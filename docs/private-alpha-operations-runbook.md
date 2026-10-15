@@ -61,6 +61,13 @@ compose=(
 
 ## Fast triage
 
+For client-IP attribution and abuse-protection enablement, follow
+[trusted proxy hardening](trusted-proxy-hardening.md). Its additive proxy overlay
+must follow all actual release overrides; do not substitute the two-file example
+above for an operator's complete invocation. Preserve the deliberate Caddyfile
+customization, existing image pins, networks and volumes. Establishing the link
+requires separately authorized backend/edge recreation, not a stack-wide restart.
+
 ### Common first minute
 
 ```bash

@@ -1,0 +1,8 @@
+# Audit-time synthetic release selections. Not a production deployment manifest.
+services:
+  backend:
+    image: hoi4-release-backend:39b8f13
+  frontend:
+    image: hoi4-release-frontend:d6579d3
+  migrate:
+    image: hoi4-release-backend:d6579d3

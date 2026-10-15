@@ -1,0 +1,28 @@
+# Append after the private-alpha and release overlays. No images/volumes change.
+# All addresses must be selected after checking the target host's routes/networks.
+services:
+  backend:
+    environment:
+      HOI4_TRUSTED_PROXY_CIDRS: "${HOI4_PROXY_EDGE_IPV4:?Choose a reserved proxy IPv4 address}/32"
+    networks:
+      application: {}
+      database: {}
+      proxy_link:
+        aliases:
+          - backend-proxy
+
+  edge:
+    environment:
+      HOI4_BACKEND_UPSTREAM: backend-proxy:3001
+    networks:
+      application: {}
+      proxy_link:
+        ipv4_address: ${HOI4_PROXY_EDGE_IPV4:?Choose a reserved proxy IPv4 address}
+
+networks:
+  proxy_link:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${HOI4_PROXY_LINK_SUBNET:?Choose a non-overlapping private IPv4 subnet}
+          ip_range: ${HOI4_PROXY_LINK_DYNAMIC_RANGE:?Choose a dynamic range excluding the proxy address}

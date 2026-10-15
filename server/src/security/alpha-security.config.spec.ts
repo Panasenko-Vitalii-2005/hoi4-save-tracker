@@ -47,4 +47,24 @@ describe('alpha security configuration', () => {
       expect(() => trustedProxyCidrs(invalid)).toThrow();
     }
   });
+
+  test('missing/whitespace proxy trust stays disabled; exact IPv4 and IPv6 peers are accepted', () => {
+    delete process.env.HOI4_TRUSTED_PROXY_CIDRS;
+    expect(trustedProxyCidrs()).toEqual([]);
+    expect(trustedProxyCidrs('  ')).toEqual([]);
+    expect(trustedProxyCidrs('10.253.247.2/32,2001:db8::2/128')).toEqual([
+      '10.253.247.2/32',
+      '2001:db8::2/128',
+    ]);
+    for (const invalid of [
+      'edge',
+      '10.253.247.2/-1',
+      '10.253.247.2/32/1',
+      '10.253.247.2/32,',
+    ])
+      expect(() => trustedProxyCidrs(invalid)).toThrow();
+    expect(() =>
+      trustedProxyCidrs(Array(33).fill('127.0.0.1/32').join(',')),
+    ).toThrow();
+  });
 });

@@ -66,7 +66,7 @@ describe('alpha admission HTTP abuse boundary', () => {
     logout: jest.fn(),
   };
 
-  async function initialize(trusted = '') {
+  async function initialize(trusted = '', secure = false) {
     process.env.HOI4_ABUSE_PROTECTION_ENABLED = 'true';
     process.env.HOI4_TRUSTED_PROXY_CIDRS = trusted;
     process.env.HOI4_CORS_ORIGIN = ORIGIN;
@@ -77,7 +77,7 @@ describe('alpha admission HTTP abuse boundary', () => {
       .overrideProvider(AuthService)
       .useValue(auth)
       .overrideProvider(SESSION_COOKIE_SECURE)
-      .useValue(false)
+      .useValue(secure)
       .compile();
     app = module.createNestApplication();
     configureHttpSecurity(app);
@@ -205,6 +205,81 @@ describe('alpha admission HTTP abuse boundary', () => {
       .get('/api/share/test')
       .set('X-Forwarded-For', '198.51.100.11')
       .expect(200);
+  });
+
+  test('untrusted forwarding header variants cannot rotate the socket IP bucket', async () => {
+    for (let i = 0; i < 60; i++)
+      await request(app.getHttpServer())
+        .get('/api/share/test')
+        .set('X-Forwarded-For', `198.51.100.${i}`)
+        .set('X-Real-IP', `203.0.113.${i}`)
+        .set('Forwarded', `for="[2001:db8::${i}]";proto=https`)
+        .expect(200);
+    expectLimit(
+      await request(app.getHttpServer())
+        .get('/api/share/test')
+        .set('X-Real-IP', '192.0.2.1')
+        .set('Forwarded', 'for=192.0.2.1')
+        .expect(429),
+    );
+  });
+
+  test('mapped and ordinary IPv4 clients share a bucket; a different client retains its own budget', async () => {
+    await app.close();
+    await initialize('127.0.0.1/32');
+    for (let i = 0; i < 60; i++)
+      await request(app.getHttpServer())
+        .get('/api/share/test')
+        .set(
+          'X-Forwarded-For',
+          i % 2 ? '::ffff:198.51.100.10' : '198.51.100.10',
+        )
+        .set('X-Real-IP', `203.0.113.${i}`)
+        .set('Forwarded', `for=203.0.113.${i}`)
+        .expect(200);
+    expectLimit(
+      await request(app.getHttpServer())
+        .get('/api/share/test')
+        .set('X-Forwarded-For', '198.51.100.10')
+        .expect(429),
+    );
+    await request(app.getHttpServer())
+      .get('/api/share/test')
+      .set('X-Forwarded-For', '198.51.100.11')
+      .expect(200);
+  });
+
+  test('trusted HTTPS protocol retains Secure cookies and CSRF/session enforcement', async () => {
+    await app.close();
+    await initialize('127.0.0.1/32', true);
+    const csrf = await request(app.getHttpServer())
+      .get('/api/auth/csrf')
+      .set('X-Forwarded-Proto', 'https')
+      .expect(200);
+    expect(csrf.headers['set-cookie']).toEqual(
+      expect.arrayContaining([expect.stringContaining('Secure')]),
+    );
+    const throughProxy = () =>
+      request(app.getHttpServer())
+        .post('/api/analyze')
+        .set('Host', 'proxy.example.invalid')
+        .set('X-Forwarded-Proto', 'https')
+        .set('Origin', 'https://proxy.example.invalid')
+        .set('Cookie', `hoi4_csrf=${TOKEN}; hoi4_session=${'u'.repeat(43)}`);
+    await throughProxy().set('X-CSRF-Token', TOKEN).expect(201);
+    await throughProxy().expect(403);
+    await throughProxy()
+      .set('X-CSRF-Token', TOKEN)
+      .set('Origin', 'https://attacker.example.invalid')
+      .expect(403);
+    await throughProxy()
+      .set('X-CSRF-Token', TOKEN)
+      .set('Cookie', `hoi4_csrf=${TOKEN}`)
+      .expect(401);
+    await app.close();
+    await initialize();
+    // The same spoofed protocol from an untrusted peer cannot change sameOrigin.
+    await throughProxy().set('X-CSRF-Token', TOKEN).expect(403);
   });
   test('telemetry is limited per authenticated user, with another NAT user still usable', async () => {
     for (let i = 0; i < 120; i++)

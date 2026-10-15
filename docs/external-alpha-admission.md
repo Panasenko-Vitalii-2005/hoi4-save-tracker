@@ -92,12 +92,13 @@ Supported repository paths:
    Auth does **not** change this API proxy topology.
 2. Local Compose: browser -> frontend nginx -> backend:3001.
 
-Backend has no published host port in either repository configuration. Trust only
-the controlled application-network CIDR or exact proxy addresses actually observed
-by the backend. Do not trust database networks, all RFC1918 space, arbitrary hop
-counts, user IPs, or unreviewed alternative ingress. A network CIDR implicitly trusts
-every member: keep membership limited to controlled application containers and
-review any additional overrides. Do not expose backend:3001 publicly.
+Backend has no published host port in either repository configuration. For alpha,
+use the [dedicated proxy-link hardening overlay](trusted-proxy-hardening.md): reserve
+Caddy's address outside dynamic allocation and trust only that `/32`. Do not trust
+the entire application subnet: every sibling would become a forwarding authority.
+Keep original networks unchanged. Local nginx requires its own explicitly reviewed
+peer configuration, not the alpha edge address. Never trust database networks, all
+RFC1918 space, hop counts, user IPs or unreviewed ingress. Do not expose backend:3001.
 
 [Express's IP/CIDR trust model](https://expressjs.com/en/guide/behind-proxies/)
 walks from the socket through forwarded addresses right-to-left, stopping at the
@@ -160,9 +161,11 @@ entitlements. Keep one backend replica and the A3 capacity gate for this cohort.
 4. Run config-only validation locally (`node server/scripts/verify-capacity-compose.cjs`)
    with its **synthetic** fixture. It checks all 17 capacity/security settings in
    local/alpha default/override combinations without a daemon or real env contents.
-   After approval, use the existing approved deployment procedure to build/recreate
-   **backend only**, preserving volumes/overrides and Caddy. This task performs none
-   of those remote actions.
+   For a flag-only change on an established boundary, recreate backend only through
+   the approved procedure. Establishing the dedicated proxy link instead requires
+   the hardening runbook's coordinated backend/edge recreation, preserving release
+   images, volumes, existing networks and the deliberate Caddy override. Neither
+   procedure authorizes migrations or unrelated service recreation.
 5. Verify inside the running backend, outputting booleans/counts only:
 
    ```bash

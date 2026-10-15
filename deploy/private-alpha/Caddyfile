@@ -13,7 +13,7 @@
 	}
 
 	handle /api/* {
-		reverse_proxy backend:3001
+		reverse_proxy {$HOI4_BACKEND_UPSTREAM:backend:3001}
 	}
 
 	handle {
