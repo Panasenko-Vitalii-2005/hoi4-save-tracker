@@ -76,17 +76,33 @@ send_success_heartbeat() {
   return 0
 }
 
+resolve_backend_container_id() {
+  local existing_id
+  if [[ ! "$backend_container_ids" =~ ^[a-f0-9]{12,64}$ ]] ||
+    ! existing_id="$(docker container inspect --format '{{.Id}}' "$backend_container_ids")" ||
+    [[ ! "$existing_id" =~ ^[a-f0-9]{64}$ || "$existing_id" != "$backend_container_ids"* ]]; then
+    echo "The Private Alpha backup requires exactly one existing backend container ID." >&2
+    return 1
+  fi
+  backend_container_ids="$existing_id"
+}
+
 restart_backend_if_needed() {
   if [[ "$backend_stopped_by_script" != true ]]; then
     return 0
   fi
 
+  if ! resolve_backend_container_id; then
+    return 1
+  fi
   echo "Restarting backend after analysis-history snapshot."
-  if ! "${compose[@]}" start backend; then
+  # Compose start also traverses dependencies (including migrate). Resume only
+  # the captured container, retaining its release image, mounts and networks.
+  if ! docker container start "$backend_container_ids"; then
     return 1
   fi
 
-  if [[ -z "$("${compose[@]}" ps --status running --quiet backend)" ]]; then
+  if [[ "$(docker container inspect --format '{{.State.Running}}' "$backend_container_ids")" != true ]]; then
     echo "Backend did not return to the running state." >&2
     return 1
   fi
@@ -123,15 +139,18 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 backend_container_ids="$("${compose[@]}" ps --all --quiet backend)"
-if [[ "$backend_container_ids" == *$'\n'* ]]; then
-  echo "The Private Alpha backup supports exactly one backend container." >&2
-  exit 1
-fi
+resolve_backend_container_id
 
-if [[ -n "$("${compose[@]}" ps --status running --quiet backend)" ]]; then
+running_backend_container_ids="$("${compose[@]}" ps --status running --quiet backend)"
+if [[ -n "$running_backend_container_ids" ]]; then
+  if [[ ! "$running_backend_container_ids" =~ ^[a-f0-9]{12,64}$ ||
+    "$backend_container_ids" != "$running_backend_container_ids"* ]]; then
+    echo "The running backend no longer matches the captured container ID." >&2
+    exit 1
+  fi
   backend_stopped_by_script=true
   echo "Stopping backend briefly for a consistent analysis-history snapshot."
-  "${compose[@]}" stop backend
+  docker container stop "$backend_container_ids"
 
   if [[ -n "$("${compose[@]}" ps --status running --quiet backend)" ]]; then
     echo "Backend is still running; refusing to archive a writable volume." >&2
