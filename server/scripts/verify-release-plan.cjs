@@ -1,0 +1,1460 @@
+/* Image-only application releases. Docker/config output never reaches the console. */
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFileSync, spawnSync } = require('node:child_process');
+const { validateProxy } = require('./verify-trusted-proxy-compose.cjs');
+const {
+  verifyCreatorImage,
+  readImageEvidence,
+} = require('./release-image-identity.cjs');
+const {
+  verifyRuntimeService,
+  effectiveHealth,
+} = require('./release-runtime.cjs');
+
+const SERVICES = ['backend', 'frontend', 'edge', 'postgres', 'migrate'];
+const ROLES = ['base', 'privateAlpha', 'releaseBase', 'releaseImages', 'proxy'];
+const ID = /^sha256:[a-f0-9]{64}$/;
+const HEX = /^[a-f0-9]{64}$/;
+const REF = /^[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
+class ReleaseError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+function check(value, code) {
+  if (!value) throw new ReleaseError(code);
+}
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((k) => [k, canonical(value[k])]),
+    );
+  return value;
+}
+function hash(value) {
+  return crypto
+    .createHash('sha256')
+    .update(
+      typeof value === 'string' || Buffer.isBuffer(value)
+        ? value
+        : JSON.stringify(canonical(value)),
+    )
+    .digest('hex');
+}
+function equal(a, b, code) {
+  check(hash(a) === hash(b), code);
+}
+// Compose's emitted model doubles literal dollars for round-tripping. Runtime
+// inspect is raw: undo escaping once, never shell expansion/interpolation.
+function runtimeModel(value) {
+  if (typeof value === 'string') return value.replaceAll('$$', '$');
+  if (Array.isArray(value)) return value.map(runtimeModel);
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, runtimeModel(v)]),
+    );
+  return value;
+}
+function keys(value, expected, code = 'MANIFEST_SCHEMA') {
+  check(value && typeof value === 'object' && !Array.isArray(value), code);
+  equal(Object.keys(value).sort(), [...expected].sort(), code);
+}
+function absolute(value) {
+  check(
+    typeof value === 'string' &&
+      path.isAbsolute(value) &&
+      !value.includes('\0') &&
+      value === path.resolve(value),
+    'ABSOLUTE_PATH_REQUIRED',
+  );
+  return path.resolve(value);
+}
+function trustedOwner(info) {
+  return (
+    info.uid === 0 ||
+    info.uid === process.getuid() ||
+    (process.getuid() === 0 &&
+      /^\d+$/.test(process.env.SUDO_UID || '') &&
+      info.uid === Number(process.env.SUDO_UID))
+  );
+}
+// No untrusted ancestor may rename a protected input, lock or receipt directory.
+// A root/operator-owned sticky ancestor (e.g. /tmp) protects the next trusted
+// component from other users; an ordinary writable directory does not.
+function validateAncestors(
+  file,
+  io = fs,
+  platform = process.platform,
+  owner = trustedOwner,
+) {
+  const resolved = absolute(file);
+  const root = path.parse(resolved).root;
+  const components = [root];
+  let current = root;
+  for (const part of path
+    .relative(root, path.dirname(resolved))
+    .split(path.sep)
+    .filter(Boolean)) {
+    current = path.join(current, part);
+    components.push(current);
+  }
+  for (const dir of components) {
+    const info = io.lstatSync(dir);
+    check(
+      info.isDirectory() && !info.isSymbolicLink(),
+      'UNSAFE_PATH_COMPONENT',
+    );
+    if (platform !== 'win32') {
+      check(owner(info), 'UNTRUSTED_PATH_OWNER');
+      check(
+        (info.mode & 0o022) === 0 || (info.mode & 0o1000) !== 0,
+        'WRITABLE_PATH_COMPONENT',
+      );
+    }
+  }
+}
+function regular(file, privateFile = false) {
+  validateAncestors(file);
+  const info = fs.lstatSync(file);
+  check(
+    info.isFile() && !info.isSymbolicLink() && info.nlink === 1,
+    'UNSAFE_FILE',
+  );
+  check(fs.realpathSync(file) === path.resolve(file), 'SYMLINK_PATH');
+  if (process.platform !== 'win32') {
+    check(
+      (info.mode & (privateFile ? 0o077 : 0o022)) === 0,
+      'PRIVATE_FILE_PERMISSIONS',
+    );
+    check(trustedOwner(info), 'PRIVATE_FILE_OWNER');
+  }
+  return info;
+}
+function readProtected(file, privateFile = false, io = fs) {
+  const expected = regular(file, privateFile);
+  check(expected.size <= 4 * 1024 * 1024, 'CONFIG_TOO_LARGE');
+  const fd = io.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const opened = io.fstatSync(fd);
+    check(
+      opened.ino === expected.ino &&
+        opened.dev === expected.dev &&
+        opened.size === expected.size,
+      'FILE_REPLACED',
+    );
+    const content = io.readFileSync(fd);
+    const after = regular(file, privateFile);
+    const final = io.fstatSync(fd);
+    check(
+      after.ino === opened.ino &&
+        after.dev === opened.dev &&
+        final.size === opened.size &&
+        final.mtimeMs === opened.mtimeMs &&
+        final.ctimeMs === opened.ctimeMs,
+      'FILE_REPLACED',
+    );
+    return content;
+  } finally {
+    io.closeSync(fd);
+  }
+}
+function fileHash(file, privateFile = false) {
+  return hash(readProtected(file, privateFile));
+}
+function privateDirectory(dir) {
+  validateAncestors(dir);
+  const info = fs.lstatSync(dir);
+  check(
+    info.isDirectory() &&
+      !info.isSymbolicLink() &&
+      fs.realpathSync(dir) === path.resolve(dir),
+    'UNSAFE_STATE_DIRECTORY',
+  );
+  if (process.platform !== 'win32') {
+    check(
+      (info.mode & 0o077) === 0 && trustedOwner(info),
+      'PRIVATE_DIRECTORY_PERMISSIONS',
+    );
+  }
+}
+function validateManifest(m) {
+  keys(m, [
+    'schemaVersion',
+    'releaseId',
+    'sourceRevisions',
+    'docker',
+    'compose',
+    'images',
+    'services',
+    'baselineContainers',
+    'infrastructure',
+    'security',
+    'migration',
+    'rollback',
+    'locks',
+    'stateDirectory',
+  ]);
+  check(
+    m.schemaVersion === 1 && /^[a-z0-9][a-z0-9-]{0,63}$/.test(m.releaseId),
+    'MANIFEST_SCHEMA',
+  );
+  keys(m.sourceRevisions, ['backend', 'frontend', 'operations']);
+  for (const rev of Object.values(m.sourceRevisions))
+    check(/^[a-f0-9]{40}$/.test(rev), 'SOURCE_REVISION');
+  keys(m.docker, ['context', 'endpoint', 'daemonId']);
+  check(
+    /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(m.docker.context),
+    'DOCKER_TARGET',
+  );
+  check(
+    /^(unix:\/\/|npipe:\/\/)/.test(m.docker.endpoint) &&
+      typeof m.docker.daemonId === 'string' &&
+      m.docker.daemonId.length > 5,
+    'DOCKER_TARGET',
+  );
+  keys(m.compose, [
+    'project',
+    'projectDirectory',
+    'envFile',
+    'baselineFiles',
+    'candidateFiles',
+    'baselineConfigSha256',
+    'candidateConfigSha256',
+  ]);
+  check(
+    /^[a-z0-9][a-z0-9_-]{0,62}$/.test(m.compose.project),
+    'COMPOSE_PROJECT',
+  );
+  absolute(m.compose.projectDirectory);
+  keys(m.compose.envFile, ['path', 'sha256']);
+  absolute(m.compose.envFile.path);
+  for (const h of [
+    m.compose.envFile.sha256,
+    m.compose.baselineConfigSha256,
+    m.compose.candidateConfigSha256,
+  ])
+    check(HEX.test(h), 'CONFIG_FINGERPRINT');
+  for (const list of [m.compose.baselineFiles, m.compose.candidateFiles]) {
+    check(Array.isArray(list) && list.length === 5, 'COMPOSE_FILE_ORDER');
+    equal(
+      list.map((f) => f.role),
+      ROLES,
+      'COMPOSE_FILE_ORDER',
+    );
+    check(
+      new Set(list.map((f) => absolute(f.path))).size === 5,
+      'COMPOSE_FILE_ORDER',
+    );
+    for (const f of list) {
+      keys(f, ['role', 'path', 'sha256']);
+      check(HEX.test(f.sha256), 'CONFIG_FINGERPRINT');
+    }
+    for (const [i, name] of [
+      [0, 'docker-compose.yml'],
+      [1, 'docker-compose.private-alpha.yml'],
+      [4, 'docker-compose.private-alpha.proxy.yml'],
+    ])
+      check(path.basename(list[i].path) === name, 'COMPOSE_FILE_ORDER');
+  }
+  for (const i of [0, 1, 2, 4])
+    equal(
+      m.compose.baselineFiles[i],
+      m.compose.candidateFiles[i],
+      'NON_IMAGE_FILE_CHANGE',
+    );
+  check(
+    m.compose.baselineFiles[3].path !== m.compose.candidateFiles[3].path,
+    'SEPARATE_RELEASE_FILES_REQUIRED',
+  );
+  keys(m.images, ['backend', 'frontend']);
+  for (const spec of Object.values(m.images)) {
+    keys(spec, [
+      'reference',
+      'imageId',
+      'previousReference',
+      'previousImageId',
+    ]);
+    check(
+      (REF.test(spec.reference) || ID.test(spec.reference)) &&
+        (REF.test(spec.previousReference) || ID.test(spec.previousReference)) &&
+        ID.test(spec.imageId) &&
+        ID.test(spec.previousImageId),
+      'IMMUTABLE_IMAGE_REQUIRED',
+    );
+  }
+  check(
+    Array.isArray(m.services) &&
+      m.services.length >= 1 &&
+      m.services.length <= 2 &&
+      new Set(m.services).size === m.services.length &&
+      m.services.every((s) => ['backend', 'frontend'].includes(s)),
+    'AUTHORIZED_SERVICES',
+  );
+  keys(m.baselineContainers, SERVICES);
+  for (const c of Object.values(m.baselineContainers)) {
+    keys(c, [
+      'id',
+      'imageId',
+      'configurationSha256',
+      'startedAt',
+      'restartCount',
+      'status',
+      'exitCode',
+    ]);
+    check(
+      HEX.test(c.id) && ID.test(c.imageId) && HEX.test(c.configurationSha256),
+      'BASELINE_CONTAINER',
+    );
+    check(
+      typeof c.startedAt === 'string' &&
+        Number.isInteger(c.restartCount) &&
+        ['running', 'exited'].includes(c.status) &&
+        Number.isInteger(c.exitCode),
+      'BASELINE_CONTAINER',
+    );
+  }
+  keys(m.infrastructure, ['networks', 'volumes']);
+  keys(m.infrastructure.networks, ['application', 'database', 'proxy_link']);
+  for (const n of Object.values(m.infrastructure.networks)) {
+    keys(n, ['id', 'sha256']);
+    check(HEX.test(n.id) && HEX.test(n.sha256), 'INFRASTRUCTURE_FINGERPRINT');
+  }
+  for (const v of Object.values(m.infrastructure.volumes)) {
+    keys(v, ['name', 'sha256']);
+    check(
+      typeof v.name === 'string' && HEX.test(v.sha256),
+      'INFRASTRUCTURE_FINGERPRINT',
+    );
+  }
+  keys(m.security, [
+    'edgeIpv4',
+    'subnet',
+    'dynamicRange',
+    'basicAuth',
+    'caddyFile',
+    'adaptedConfigSha256',
+    'activeConfigSha256',
+  ]);
+  check(m.security.basicAuth === false, 'BASIC_AUTH_POLICY_CHANGE');
+  keys(m.security.caddyFile, ['path', 'sha256']);
+  absolute(m.security.caddyFile.path);
+  for (const h of [
+    m.security.caddyFile.sha256,
+    m.security.adaptedConfigSha256,
+    m.security.activeConfigSha256,
+  ])
+    check(HEX.test(h), 'CADDY_FINGERPRINT');
+  keys(m.migration, ['decision', 'evidence', 'rollbackCompatible']);
+  check(
+    m.migration.decision === 'compatible-no-migrations' &&
+      m.migration.rollbackCompatible === true &&
+      /^[a-zA-Z0-9][a-zA-Z0-9./:_-]{2,127}$/.test(m.migration.evidence),
+    'SCHEMA_COMPATIBILITY_REQUIRED',
+  );
+  keys(m.rollback, ['releaseId']);
+  check(
+    /^[a-z0-9][a-z0-9-]{0,63}$/.test(m.rollback.releaseId) &&
+      m.rollback.releaseId !== m.releaseId,
+    'ROLLBACK_REFERENCE',
+  );
+  keys(m.locks, ['deployment', 'historyBackup']);
+  check(
+    absolute(m.locks.deployment) !== absolute(m.locks.historyBackup),
+    'DISTINCT_LOCKS_REQUIRED',
+  );
+  absolute(m.stateDirectory);
+  return m;
+}
+function loadManifest(file) {
+  return validateManifest(
+    JSON.parse(readProtected(file, true).toString('utf8')),
+  );
+}
+function sanitizedEnvironment() {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([k]) =>
+        !/^(HOI4_|POSTGRES_|PRIVATE_ALPHA_|ACME_EMAIL$|COMPOSE_|DATABASE_URL$|DOCKER_HOST$|DOCKER_CONTEXT$|DOCKER_TLS_VERIFY$|DOCKER_CERT_PATH$|DOCKER_API_VERSION$|DOCKER_DEFAULT_PLATFORM$)/i.test(
+          k,
+        ),
+    ),
+  );
+}
+let activeLockDescriptors = [];
+function runDocker(m, args, timeout = 45_000, input) {
+  if (args[0] === 'compose' && args.at(-11) === 'up') {
+    return mutationProcess(m, args, timeout);
+  }
+  try {
+    return execFileSync('docker', ['--context', m.docker.context, ...args], {
+      env: sanitizedEnvironment(),
+      encoding: 'utf8',
+      input,
+      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      timeout,
+      maxBuffer: 32 * 1024 * 1024,
+      windowsHide: true,
+    }).trim();
+  } catch {
+    throw new ReleaseError('DOCKER_COMMAND_FAILED');
+  }
+}
+function mutationProcess(
+  m,
+  args,
+  timeout,
+  runner = spawnSync,
+  descriptors = activeLockDescriptors,
+  platform = process.platform,
+) {
+  check(
+    platform === 'linux' && descriptors.length === 2,
+    'MUTATION_LOCKS_REQUIRED',
+  );
+  // A detached supervisor, not the synchronous parent, owns the mutation's
+  // deadline/process group. It inherits both flock open-file descriptions.
+  let child;
+  try {
+    child = runner(
+      process.execPath,
+      [path.join(__dirname, 'release-docker-process.cjs')],
+      {
+        input: JSON.stringify({ context: m.docker.context, args, timeout }),
+        env: sanitizedEnvironment(),
+        encoding: 'utf8',
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe', ...descriptors],
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+      },
+    );
+  } catch {
+    throw new ReleaseError('DOCKER_OPERATION_INDETERMINATE');
+  }
+  let report;
+  try {
+    report = JSON.parse(child.stdout);
+  } catch {
+    /* fixed, fail-closed error below */
+  }
+  check(
+    !child?.error &&
+      !child?.signal &&
+      child?.status === 0 &&
+      report?.state === 'completed' &&
+      Number.isInteger(report.exitCode) &&
+      report.exitCode >= 0 &&
+      report.exitCode <= 255,
+    'DOCKER_OPERATION_INDETERMINATE',
+  );
+  check(report.exitCode === 0, 'DOCKER_COMMAND_FAILED');
+  return '';
+}
+function composeArgs(m, files, args) {
+  return [
+    'compose',
+    '--project-directory',
+    m.compose.projectDirectory,
+    '--project-name',
+    m.compose.project,
+    '--env-file',
+    m.compose.envFile.path,
+    ...files.flatMap((f) => ['-f', f.path]),
+    ...args,
+  ];
+}
+function containerFingerprint(c) {
+  const config = structuredClone(c.Config);
+  for (const k of ['Image', 'Hostname', 'Labels']) delete config[k];
+  // Docker emits mount maps in non-deterministic order between inspect calls.
+  if (config.Env) config.Env.sort();
+  const host = structuredClone(c.HostConfig);
+  if (host.Binds) host.Binds.sort();
+  if (host.Mounts) host.Mounts.sort((a, b) => a.Target.localeCompare(b.Target));
+  const mounts = [...c.Mounts].sort((a, b) =>
+    a.Destination.localeCompare(b.Destination),
+  );
+  const security = {
+    appArmor: c.AppArmorProfile,
+    processLabel: c.ProcessLabel,
+    mountLabel: c.MountLabel,
+  };
+  return hash({ config, host, mounts, security });
+}
+function containerRecord(c) {
+  return {
+    id: c.Id,
+    imageId: c.Image,
+    configurationSha256: containerFingerprint(c),
+    startedAt: c.State.StartedAt,
+    restartCount: c.RestartCount,
+    status: c.State.Status,
+    exitCode: c.State.ExitCode,
+  };
+}
+function networkFingerprint(n) {
+  return hash(
+    Object.fromEntries(
+      [
+        'Id',
+        'Name',
+        'Driver',
+        'Internal',
+        'IPAM',
+        'Options',
+        'Labels',
+        'EnableIPv6',
+      ].map((k) => [k, n[k]]),
+    ),
+  );
+}
+function volumeFingerprint(v) {
+  return hash(v);
+}
+function caddyPolicy(config) {
+  const upstreams = [];
+  function visit(v) {
+    if (!v || typeof v !== 'object') return;
+    if (!Array.isArray(v)) {
+      check(
+        v.handler !== 'authentication' && v.handler !== 'http_basic',
+        'BASIC_AUTH_POLICY_CHANGE',
+      );
+      check(
+        !Object.keys(v).some((k) => k.startsWith('trusted_prox')),
+        'CADDY_PROXY_POLICY',
+      );
+      if (v.handler === 'reverse_proxy') {
+        check(!v.headers, 'CADDY_HEADER_POLICY');
+        for (const u of v.upstreams || []) upstreams.push(u.dial);
+      }
+    }
+    for (const x of Object.values(v)) visit(x);
+  }
+  visit(config);
+  equal(
+    upstreams.sort(),
+    ['backend-proxy:3001', 'frontend:80'],
+    'CADDY_UPSTREAM',
+  );
+}
+function imageDefaults(image, service) {
+  const config = structuredClone(image.Config || {});
+  config.Labels ||= {};
+  const environment = Object.fromEntries(
+    (config.Env || []).map((v) => {
+      const i = v.indexOf('=');
+      return [v.slice(0, i), v.slice(i + 1)];
+    }),
+  );
+  for (const [key, value] of Object.entries(service.environment || {})) {
+    check(value !== null, 'AMBIENT_SERVICE_ENVIRONMENT');
+    environment[key] = String(value);
+  }
+  config.Env = environment;
+  for (const [field, override] of Object.entries({
+    Cmd: 'command',
+    Entrypoint: 'entrypoint',
+    WorkingDir: 'working_dir',
+    User: 'user',
+    StopSignal: 'stop_signal',
+    StopTimeout: 'stop_grace_period',
+  }))
+    if (service[override] != null) config[field] = service[override];
+  if (service.entrypoint != null && service.command == null) config.Cmd = [];
+  config.Healthcheck = effectiveHealth(image.Config || {}, service, check);
+  const exposed = new Set(Object.keys(config.ExposedPorts || {}));
+  for (const port of service.expose || [])
+    exposed.add(String(port).includes('/') ? String(port) : `${port}/tcp`);
+  config.ExposedPorts = [...exposed].sort();
+  return config;
+}
+function validateConfigs(m, before, after) {
+  try {
+    validateProxy(before);
+    validateProxy(after);
+  } catch {
+    throw new ReleaseError('PROXY_BOUNDARY');
+  }
+  equal(
+    Object.keys(after.services).sort(),
+    [...SERVICES].sort(),
+    'UNEXPECTED_SERVICE',
+  );
+  equal(
+    Object.keys(before.services).sort(),
+    [...SERVICES].sort(),
+    'UNEXPECTED_SERVICE',
+  );
+  check(
+    before.name === m.compose.project && after.name === m.compose.project,
+    'COMPOSE_PROJECT',
+  );
+  for (const c of [before, after]) {
+    const b = c.services.backend;
+    const edge = c.services.edge;
+    check(
+      edge.networks.proxy_link.ipv4_address === m.security.edgeIpv4 &&
+        b.environment.HOI4_TRUSTED_PROXY_CIDRS === `${m.security.edgeIpv4}/32`,
+      'PROXY_BOUNDARY',
+    );
+    const allocation = c.networks.proxy_link.ipam.config[0];
+    check(
+      allocation.subnet === m.security.subnet &&
+        allocation.ip_range === m.security.dynamicRange,
+      'PROXY_BOUNDARY',
+    );
+    check(c.networks.database.internal === true, 'DATABASE_ISOLATION');
+    equal(
+      Object.keys(c.networks).sort(),
+      ['application', 'database', 'proxy_link'],
+      'NETWORK_DEFINITION_CHANGE',
+    );
+    equal(
+      Object.keys(c.services.frontend.networks),
+      ['application'],
+      'FRONTEND_NETWORK',
+    );
+    equal(
+      Object.keys(c.services.postgres.networks),
+      ['database'],
+      'DATABASE_ISOLATION',
+    );
+    equal(
+      Object.keys(c.services.migrate.networks),
+      ['database'],
+      'DATABASE_ISOLATION',
+    );
+    check(
+      !b.ports?.length &&
+        !c.services.frontend.ports?.length &&
+        !c.services.postgres.ports?.length,
+      'PUBLIC_PORT_CHANGE',
+    );
+    const mount = edge.volumes.find((v) => v.target === '/etc/caddy/Caddyfile');
+    check(
+      mount?.source === m.security.caddyFile.path && mount.read_only === true,
+      'CADDY_MOUNT',
+    );
+  }
+  equal(hash(before), m.compose.baselineConfigSha256, 'BASELINE_CONFIG_DRIFT');
+  equal(hash(after), m.compose.candidateConfigSha256, 'CANDIDATE_CONFIG_DRIFT');
+  const normalized = structuredClone(after);
+  for (const name of ['backend', 'frontend']) {
+    const spec = m.images[name];
+    check(
+      before.services[name].image === spec.previousReference &&
+        after.services[name].image === spec.reference,
+      'IMAGE_REFERENCE_MISMATCH',
+    );
+    check(
+      m.baselineContainers[name].imageId === spec.previousImageId,
+      'BASELINE_IMAGE_MISMATCH',
+    );
+    if (!m.services.includes(name))
+      check(
+        spec.reference === spec.previousReference &&
+          spec.imageId === spec.previousImageId,
+        'UNAUTHORIZED_IMAGE_CHANGE',
+      );
+    normalized.services[name].image = before.services[name].image;
+  }
+  equal(normalized, before, 'UNAUTHORIZED_CONFIG_CHANGE');
+}
+// A successful flock child leaves its lock on the shared open-file description
+// held by this Node process. Closing the parent descriptor releases it (Linux).
+function acquireLocks(m, operation) {
+  const descriptors = [];
+  const previous = activeLockDescriptors;
+  try {
+    for (const lock of [m.locks.deployment, m.locks.historyBackup]) {
+      const expected = regular(lock, true); // Existing operator-provisioned files; never replace.
+      const fd = fs.openSync(
+        lock,
+        fs.constants.O_RDWR | fs.constants.O_NOFOLLOW,
+      );
+      descriptors.push(fd);
+      const opened = fs.fstatSync(fd);
+      check(
+        opened.ino === expected.ino && opened.dev === expected.dev,
+        'LOCK_FILE_REPLACED',
+      );
+      try {
+        execFileSync('flock', ['-n', '3'], {
+          stdio: ['ignore', 'ignore', 'pipe', fd],
+          windowsHide: true,
+        });
+      } catch {
+        throw new ReleaseError('LOCK_BLOCKED');
+      }
+    }
+    activeLockDescriptors = descriptors;
+    return operation();
+  } finally {
+    activeLockDescriptors = previous;
+    for (const fd of descriptors.reverse()) fs.closeSync(fd);
+  }
+}
+function receiptPath(m) {
+  return path.join(m.stateDirectory, `${m.releaseId}.json`);
+}
+function readReceipt(m) {
+  privateDirectory(m.stateDirectory);
+  const file = receiptPath(m);
+  if (!exists(file)) return null;
+  const receipt = JSON.parse(readProtected(file, true).toString('utf8'));
+  check(receipt.manifestSha256 === hash(m), 'RECEIPT_MANIFEST_MISMATCH');
+  check(
+    [
+      'prepared',
+      'activating',
+      'active',
+      'rolling-back',
+      'rolled-back',
+      'rollback-failed',
+      'indeterminate',
+    ].includes(receipt.status) &&
+      Array.isArray(receipt.touched) &&
+      new Set(receipt.touched).size === receipt.touched.length &&
+      receipt.touched.every((s) => m.services.includes(s)),
+    'INVALID_RECEIPT',
+  );
+  keys(receipt.currentIds, SERVICES, 'INVALID_RECEIPT');
+  check(
+    Object.values(receipt.currentIds).every((id) => HEX.test(id)),
+    'INVALID_RECEIPT',
+  );
+  return receipt;
+}
+function saveReceipt(m, receipt) {
+  const file = receiptPath(m);
+  writePrivateJson(file, receipt);
+}
+function writePrivateJson(file, value, exclusive = false) {
+  const directoryPath = path.dirname(file);
+  privateDirectory(directoryPath);
+  const directory =
+    process.platform === 'linux'
+      ? fs.openSync(
+          directoryPath,
+          fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+        )
+      : null;
+  const expectedDirectory =
+    directory === null ? fs.lstatSync(directoryPath) : fs.fstatSync(directory);
+  try {
+    if (exists(file)) regular(file, true);
+    const temporary = exclusive
+      ? file
+      : path.join(directoryPath, `.release-${crypto.randomUUID()}.tmp`);
+    const fd = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    privateDirectory(directoryPath);
+    const now = fs.lstatSync(directoryPath);
+    check(
+      now.ino === expectedDirectory.ino && now.dev === expectedDirectory.dev,
+      'STATE_DIRECTORY_REPLACED',
+    );
+    if (!exclusive) {
+      if (exists(file)) regular(file, true);
+      fs.renameSync(temporary, file);
+    }
+    if (directory !== null) fs.fsyncSync(directory);
+  } finally {
+    if (directory !== null) fs.closeSync(directory);
+  }
+}
+function exists(file) {
+  try {
+    fs.lstatSync(file);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+const fencePath = (m) => `${m.locks.deployment}.operation.json`;
+function requireSettled(m) {
+  // This gate is shared by releases using the same deployment lock, NOT a
+  // per-release receipt. Neither flock release nor PID disappearance clears it.
+  validateAncestors(fencePath(m));
+  check(
+    !exists(fencePath(m)),
+    'INDETERMINATE_OPERATION_RECONCILIATION_REQUIRED',
+  );
+}
+function createTool(options = {}) {
+  const docker = options.docker || runDocker;
+  const locks = options.locks || acquireLocks;
+  const imageEvidence =
+    options.imageEvidence ||
+    ((m, id) => readImageEvidence(m, id, sanitizedEnvironment()));
+  let operationFence = null;
+  function fence(m) {
+    if (operationFence) {
+      const current = JSON.parse(readProtected(fencePath(m), true));
+      check(current.token === operationFence.token, 'OPERATION_FENCE_REPLACED');
+      return;
+    }
+    requireSettled(m);
+    operationFence = {
+      token: crypto.randomUUID(),
+      releaseId: m.releaseId,
+      manifestSha256: hash(m),
+      state: 'in-progress',
+    };
+    writePrivateJson(fencePath(m), operationFence, true);
+  }
+  function markIndeterminate(m) {
+    if (operationFence) {
+      fence(m);
+      operationFence.state = 'indeterminate';
+      writePrivateJson(fencePath(m), operationFence);
+    }
+  }
+  function finishFence(m) {
+    if (!operationFence) return;
+    fence(m);
+    fs.unlinkSync(fencePath(m)); // Only this invocation's protected, token-verified journal.
+    if (process.platform === 'linux') {
+      const dir = fs.openSync(
+        path.dirname(fencePath(m)),
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+      );
+      try {
+        fs.fsyncSync(dir);
+      } finally {
+        fs.closeSync(dir);
+      }
+    }
+    operationFence = null;
+  }
+  function validateFiles(m) {
+    privateDirectory(m.stateDirectory);
+    for (const f of [
+      ...m.compose.baselineFiles,
+      ...m.compose.candidateFiles,
+      m.compose.envFile,
+      m.security.caddyFile,
+    ])
+      check(
+        fileHash(f.path, f === m.compose.envFile) === f.sha256,
+        'FILE_DRIFT',
+      );
+  }
+  const json = (m, args) => JSON.parse(docker(m, args));
+  function collect(m) {
+    validateFiles(m);
+    const context = json(m, ['context', 'inspect', m.docker.context]);
+    check(
+      context.length === 1 &&
+        context[0].Endpoints.docker.Host === m.docker.endpoint,
+      'DOCKER_TARGET_MISMATCH',
+    );
+    const info = json(m, ['info', '--format', '{{json .}}']);
+    check(
+      info.ID === m.docker.daemonId && info.OSType === 'linux',
+      'DOCKER_TARGET_MISMATCH',
+    );
+    const before = json(
+      m,
+      composeArgs(m, m.compose.baselineFiles, ['config', '--format', 'json']),
+    );
+    const after = json(
+      m,
+      composeArgs(m, m.compose.candidateFiles, ['config', '--format', 'json']),
+    );
+    validateConfigs(m, before, after);
+    const inspectedImages = {};
+    for (const [name, spec] of Object.entries(m.images)) {
+      const defaults = [];
+      for (const [reference, id] of [
+        [spec.reference, spec.imageId],
+        [spec.previousReference, spec.previousImageId],
+      ]) {
+        const images = json(m, ['image', 'inspect', reference]);
+        check(
+          images.length === 1 &&
+            images[0].Id === id &&
+            images[0].Os === 'linux',
+          'IMAGE_ID_MISMATCH',
+        );
+        check(
+          images[0].Architecture === info.Architecture ||
+            (info.Architecture === 'x86_64' &&
+              images[0].Architecture === 'amd64') ||
+            (info.Architecture === 'aarch64' &&
+              images[0].Architecture === 'arm64'),
+          'IMAGE_PLATFORM',
+        );
+        defaults.push(
+          imageDefaults(images[0], runtimeModel(after.services[name])),
+        );
+        inspectedImages[id] = images[0];
+      }
+      equal(defaults[0], defaults[1], 'IMAGE_DEFAULT_CONFIG_CHANGE');
+    }
+    const ids = docker(m, [
+      'ps',
+      '--all',
+      '--quiet',
+      '--no-trunc',
+      '--filter',
+      `label=com.docker.compose.project=${m.compose.project}`,
+    ])
+      .split(/\s+/)
+      .filter(Boolean);
+    check(ids.length === SERVICES.length, 'UNEXPECTED_CONTAINER');
+    const containers = {};
+    for (const c of json(m, ['inspect', ...ids])) {
+      const labels = c.Config.Labels;
+      const name = labels['com.docker.compose.service'];
+      check(
+        SERVICES.includes(name) &&
+          !containers[name] &&
+          labels['com.docker.compose.project'] === m.compose.project &&
+          labels['com.docker.compose.oneoff']?.toLowerCase() !== 'true',
+        'UNEXPECTED_CONTAINER',
+      );
+      containers[name] = c;
+    }
+    equal(
+      Object.keys(containers).sort(),
+      [...SERVICES].sort(),
+      'UNEXPECTED_CONTAINER',
+    );
+    // Reconcile the independently captured runtime with effective image/Compose
+    // properties BEFORE recreation, including rollback/no-op eligibility.
+    const effectiveBefore = runtimeModel(before);
+    for (const name of m.services) {
+      const c = containers[name];
+      check(inspectedImages[c.Image], 'RUNTIME_IMAGE_DRIFT');
+      verifyRuntimeService(
+        name,
+        effectiveBefore.services[name],
+        c,
+        inspectedImages[c.Image],
+        effectiveBefore,
+        { check, equal },
+      );
+    }
+    const creator = structuredClone(before);
+    for (const name of m.services)
+      creator.services[name].image = containers[name].Config.Image;
+    // Re-hash Compose's escaped, resolved round-trip data without rereading env
+    // files. Compose consumes its own doubled-dollar escaping exactly once.
+    // This is config inspection only; every `up` still uses exactly five files.
+    const version = docker(m, ['compose', 'version', '--short'])
+      .replace(/^v/, '')
+      .replace(/-desktop\.\d+$/, '');
+    const hashes = docker(
+      m,
+      [
+        'compose',
+        '--project-directory',
+        m.compose.projectDirectory,
+        '--project-name',
+        m.compose.project,
+        '-f',
+        '-',
+        'config',
+        '--no-env-resolution',
+        '--hash',
+        '*',
+      ],
+      45_000,
+      JSON.stringify(creator),
+    );
+    const creatorHashes = Object.fromEntries(
+      hashes
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((row) => {
+          const parts = row.trim().split(/\s+/);
+          check(
+            parts.length === 2 &&
+              SERVICES.includes(parts[0]) &&
+              HEX.test(parts[1]),
+            'COMPOSE_CREATOR_EVIDENCE',
+          );
+          return parts;
+        }),
+    );
+    for (const name of m.services) {
+      const c = containers[name],
+        labels = c.Config.Labels;
+      check(
+        labels['com.docker.compose.config-hash'] === creatorHashes[name] &&
+          HEX.test(creatorHashes[name]),
+        'BASELINE_COMPOSE_IDENTITY',
+      );
+      check(
+        labels['com.docker.compose.version'] === version &&
+          labels['com.docker.compose.project.working_dir'] ===
+            m.compose.projectDirectory,
+        'COMPOSE_CREATOR_EVIDENCE',
+      );
+      try {
+        verifyCreatorImage(
+          {
+            version,
+            container: c,
+            image: inspectedImages[c.Image],
+            service: effectiveBefore.services[name],
+            daemon: info,
+          },
+          () => imageEvidence(m, c.Image),
+        );
+      } catch {
+        throw new ReleaseError('COMPOSE_CREATOR_EVIDENCE');
+      }
+    }
+    const networks = {};
+    for (const [name, spec] of Object.entries(m.infrastructure.networks)) {
+      const [n] = json(m, ['network', 'inspect', spec.id]);
+      check(
+        n.Id === spec.id &&
+          networkFingerprint(n) === spec.sha256 &&
+          n.Name === before.networks[name].name,
+        'NETWORK_DRIFT',
+      );
+      networks[name] = n;
+    }
+    for (const [name, c] of Object.entries(containers)) {
+      const expected = Object.keys(before.services[name].networks)
+        .map((n) => before.networks[n].name)
+        .sort();
+      equal(
+        Object.keys(c.NetworkSettings.Networks).sort(),
+        expected,
+        'RUNTIME_NETWORK_MEMBERSHIP',
+      );
+      for (const [network, attachment] of Object.entries(
+        c.NetworkSettings.Networks,
+      )) {
+        if (c.State.Running)
+          check(
+            attachment.NetworkID ===
+              Object.values(networks).find((n) => n.Name === network)?.Id,
+            'RUNTIME_NETWORK_ID',
+          );
+        if (attachment.Aliases?.includes('backend-proxy'))
+          check(
+            name === 'backend' && network === networks.proxy_link.Name,
+            'RUNTIME_PROXY_ALIAS',
+          );
+      }
+    }
+    if (containers.backend.State.Running)
+      check(
+        containers.backend.NetworkSettings.Networks[
+          networks.proxy_link.Name
+        ].Aliases?.includes('backend-proxy'),
+        'RUNTIME_PROXY_ALIAS',
+      );
+    check(
+      containers.backend.Config.Env.includes(
+        `HOI4_TRUSTED_PROXY_CIDRS=${m.security.edgeIpv4}/32`,
+      ) &&
+        containers.edge.Config.Env.includes(
+          'HOI4_BACKEND_UPSTREAM=backend-proxy:3001',
+        ),
+      'RUNTIME_PROXY_ENVIRONMENT',
+    );
+    equal(
+      Object.keys(before.volumes || {}).sort(),
+      Object.keys(m.infrastructure.volumes).sort(),
+      'VOLUME_DRIFT',
+    );
+    for (const [name, spec] of Object.entries(m.infrastructure.volumes)) {
+      check(before.volumes[name].name === spec.name, 'VOLUME_DRIFT');
+      const [v] = json(m, ['volume', 'inspect', spec.name]);
+      check(volumeFingerprint(v) === spec.sha256, 'VOLUME_DRIFT');
+    }
+    const edge = containers.edge;
+    check(
+      edge.NetworkSettings.Networks[networks.proxy_link.Name]?.IPAddress ===
+        m.security.edgeIpv4,
+      'EDGE_ADDRESS_DRIFT',
+    );
+    equal(
+      Object.keys(networks.proxy_link.Containers || {}).sort(),
+      [containers.backend, edge]
+        .filter((c) => c.State.Running)
+        .map((c) => c.Id)
+        .sort(),
+      'PROXY_MEMBERSHIP_DRIFT',
+    );
+    const adapted = json(m, [
+      'exec',
+      edge.Id,
+      'caddy',
+      'adapt',
+      '--config',
+      '/etc/caddy/Caddyfile',
+      '--adapter',
+      'caddyfile',
+    ]);
+    const active = json(m, [
+      'exec',
+      edge.Id,
+      'cat',
+      '/config/caddy/autosave.json',
+    ]);
+    caddyPolicy(adapted);
+    caddyPolicy(active);
+    check(
+      hash(adapted) === m.security.adaptedConfigSha256 &&
+        hash(active) === m.security.activeConfigSha256,
+      'CADDY_CONFIG_DRIFT',
+    );
+    return { before, after, containers };
+  }
+  function verifyState(m, snapshot, receipt, rollback = false) {
+    for (const name of SERVICES) {
+      const c = snapshot.containers[name];
+      const baseline = m.baselineContainers[name];
+      const record = containerRecord(c);
+      if (!m.services.includes(name))
+        equal(record, baseline, 'PROTECTED_CONTAINER_DRIFT');
+      else {
+        check(
+          record.configurationSha256 === baseline.configurationSha256,
+          'RUNTIME_CONFIG_DRIFT',
+        );
+        if (c.Id === baseline.id)
+          equal(record, baseline, 'BASELINE_RUNTIME_DRIFT');
+        else if (receipt?.currentRecords?.[name])
+          equal(record, receipt.currentRecords[name], 'RELEASE_RUNTIME_DRIFT');
+        const known = [baseline.id, receipt?.currentIds?.[name]].filter(
+          Boolean,
+        );
+        check(known.includes(c.Id), 'CONTAINER_ID_DRIFT');
+        const allowed = rollback
+          ? [m.images[name].imageId, m.images[name].previousImageId]
+          : [
+              m.images[name].previousImageId,
+              ...(receipt?.status === 'active' ? [m.images[name].imageId] : []),
+            ];
+        check(allowed.includes(c.Image), 'RUNTIME_IMAGE_DRIFT');
+      }
+    }
+  }
+  function plan(m) {
+    validateManifest(m);
+    requireSettled(m);
+    const snapshot = collect(m);
+    const receipt = readReceipt(m);
+    check(
+      !receipt || ['active', 'rolled-back'].includes(receipt.status),
+      'INCOMPLETE_RELEASE_USE_ROLLBACK',
+    );
+    verifyState(m, snapshot, receipt);
+    for (const name of ['backend', 'frontend', 'edge', 'postgres']) {
+      const c = snapshot.containers[name];
+      check(
+        c.State.Running &&
+          (!c.State.Health || c.State.Health.Status === 'healthy'),
+        'SERVICE_NOT_HEALTHY',
+      );
+    }
+    const changes = m.services.filter(
+      (name) => snapshot.containers[name].Image !== m.images[name].imageId,
+    );
+    const records = Object.fromEntries(
+      SERVICES.map((s) => [s, containerRecord(snapshot.containers[s])]),
+    );
+    const token = hash({ manifest: hash(m), records });
+    return {
+      outcome: 'PLAN',
+      releaseId: m.releaseId,
+      changes,
+      token,
+      snapshot,
+      receipt,
+    };
+  }
+  function up(m, files, name) {
+    validateFiles(m);
+    fence(m); // fsync before spawning any potentially mutating subprocess.
+    docker(
+      m,
+      composeArgs(m, files, [
+        'up',
+        '-d',
+        '--no-deps',
+        '--no-build',
+        '--pull',
+        'never',
+        '--force-recreate',
+        '--wait',
+        '--wait-timeout',
+        '90',
+        name,
+      ]),
+      120_000,
+    );
+  }
+  function recordAttempt(m, receipt, name) {
+    // Read just our service after Docker returns/fails. Never assume its ID survived.
+    const ids = docker(m, [
+      'ps',
+      '--all',
+      '--quiet',
+      '--no-trunc',
+      '--filter',
+      `label=com.docker.compose.project=${m.compose.project}`,
+      '--filter',
+      `label=com.docker.compose.service=${name}`,
+    ])
+      .split(/\s+/)
+      .filter(Boolean);
+    check(ids.length === 1, 'ATTEMPT_CONTAINER_MISSING');
+    const [c] = json(m, ['inspect', ids[0]]);
+    check(
+      c.Config.Labels['com.docker.compose.project'] === m.compose.project &&
+        c.Config.Labels['com.docker.compose.service'] === name &&
+        [m.images[name].imageId, m.images[name].previousImageId].includes(
+          c.Image,
+        ) &&
+        containerFingerprint(c) ===
+          m.baselineContainers[name].configurationSha256,
+      'ATTEMPT_CONTAINER_UNSAFE',
+    );
+    receipt.currentIds[name] = c.Id;
+    receipt.currentRecords[name] = containerRecord(c);
+    saveReceipt(m, receipt);
+  }
+  function restore(m, receipt) {
+    check(
+      receipt &&
+        receipt.manifestSha256 === hash(m) &&
+        receipt.touched.every((s) => m.services.includes(s)),
+      'ROLLBACK_RECEIPT_REQUIRED',
+    );
+    verifyState(m, collect(m), receipt, true);
+    receipt.status = 'rolling-back';
+    saveReceipt(m, receipt);
+    for (const name of [...receipt.touched].reverse()) {
+      up(m, m.compose.baselineFiles, name);
+      recordAttempt(m, receipt, name);
+      const snapshot = collect(m);
+      verifyState(m, snapshot, receipt, true);
+      check(
+        snapshot.containers[name].Image === m.images[name].previousImageId &&
+          snapshot.containers[name].State.Running &&
+          (!snapshot.containers[name].State.Health ||
+            snapshot.containers[name].State.Health.Status === 'healthy'),
+        'ROLLBACK_HEALTH_FAILED',
+      );
+    }
+    receipt.status = 'rolled-back';
+    saveReceipt(m, receipt);
+    finishFence(m);
+    return {
+      outcome: 'ROLLED_BACK',
+      releaseId: m.releaseId,
+      services: receipt.touched,
+    };
+  }
+  function activate(m, approval) {
+    validateManifest(m);
+    return locks(m, () => {
+      const p = plan(m);
+      check(
+        HEX.test(approval) && approval === p.token,
+        'PLAN_APPROVAL_MISMATCH',
+      );
+      if (!p.changes.length)
+        return { outcome: 'NO_OP', releaseId: m.releaseId, services: [] };
+      const receipt = {
+        manifestSha256: hash(m),
+        previousReleaseId: m.rollback.releaseId,
+        approval,
+        status: 'prepared',
+        touched: [],
+        currentIds: Object.fromEntries(
+          SERVICES.map((s) => [s, p.snapshot.containers[s].Id]),
+        ),
+        currentRecords: {},
+        previousContainers: Object.fromEntries(
+          SERVICES.map((s) => [s, containerRecord(p.snapshot.containers[s])]),
+        ),
+        previousConfigurationSha256: hash(p.snapshot.before),
+        previousContext: {
+          project: m.compose.project,
+          projectDirectory: m.compose.projectDirectory,
+          envFile: m.compose.envFile,
+          files: m.compose.baselineFiles,
+        },
+        infrastructure: m.infrastructure,
+        previousImages: Object.fromEntries(
+          Object.entries(m.images).map(([s, i]) => [
+            s,
+            { reference: i.previousReference, imageId: i.previousImageId },
+          ]),
+        ),
+      };
+      saveReceipt(m, receipt);
+      // Repeat every input/runtime check after writing recovery metadata, before up.
+      try {
+        verifyState(m, collect(m), receipt);
+        for (const name of ['backend', 'frontend'].filter((s) =>
+          p.changes.includes(s),
+        )) {
+          receipt.status = 'activating';
+          receipt.touched.push(name);
+          saveReceipt(m, receipt);
+          let uncertain = false;
+          try {
+            up(m, m.compose.candidateFiles, name);
+          } catch (error) {
+            uncertain = error.code === 'DOCKER_OPERATION_INDETERMINATE';
+            throw error;
+          } finally {
+            if (!uncertain) recordAttempt(m, receipt, name);
+          }
+          const snapshot = collect(m);
+          verifyState(m, snapshot, receipt, true);
+          check(
+            snapshot.containers[name].Image === m.images[name].imageId &&
+              snapshot.containers[name].State.Running &&
+              (!snapshot.containers[name].State.Health ||
+                snapshot.containers[name].State.Health.Status === 'healthy'),
+            'ACTIVATION_HEALTH_FAILED',
+          );
+        }
+        receipt.status = 'active';
+        saveReceipt(m, receipt);
+        finishFence(m);
+        return {
+          outcome: 'ACTIVATED',
+          releaseId: m.releaseId,
+          services: p.changes,
+        };
+      } catch (error) {
+        if (error.code === 'DOCKER_OPERATION_INDETERMINATE') {
+          receipt.status = 'indeterminate';
+          saveReceipt(m, receipt);
+          markIndeterminate(m);
+          throw new ReleaseError(
+            'INDETERMINATE_OPERATION_RECONCILIATION_REQUIRED',
+          );
+        }
+        try {
+          return { ...restore(m, receipt), activationFailed: true };
+        } catch (rollbackError) {
+          receipt.status =
+            rollbackError.code === 'DOCKER_OPERATION_INDETERMINATE'
+              ? 'indeterminate'
+              : 'rollback-failed';
+          saveReceipt(m, receipt);
+          markIndeterminate(m);
+          throw new ReleaseError('ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED');
+        }
+      }
+    });
+  }
+  function rollback(m) {
+    validateManifest(m);
+    return locks(m, () => {
+      requireSettled(m);
+      const receipt = readReceipt(m);
+      check(receipt, 'ROLLBACK_RECEIPT_REQUIRED');
+      if (receipt.status === 'rolled-back') {
+        verifyState(m, collect(m), receipt, true);
+        return { outcome: 'NO_OP', releaseId: m.releaseId, services: [] };
+      }
+      try {
+        return restore(m, receipt);
+      } catch (error) {
+        receipt.status =
+          error.code === 'DOCKER_OPERATION_INDETERMINATE'
+            ? 'indeterminate'
+            : 'rollback-failed';
+        saveReceipt(m, receipt);
+        markIndeterminate(m);
+        throw new ReleaseError('ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED');
+      }
+    });
+  }
+  return { plan, activate, rollback };
+}
+function main(argv) {
+  check(argv.length >= 2, 'USAGE_plan_OR_activate_OR_rollback_MANIFEST');
+  const [command, file, flag, approval] = argv;
+  check(['plan', 'activate', 'rollback'].includes(command), 'USAGE');
+  check(
+    command === 'activate'
+      ? argv.length === 4 && flag === '--approve'
+      : argv.length === 2,
+    'USAGE',
+  );
+  if (command !== 'plan')
+    check(process.platform === 'linux', 'ACTIVATION_REQUIRES_LINUX');
+  const m = loadManifest(file);
+  const tool = createTool();
+  const result =
+    command === 'activate' ? tool.activate(m, approval) : tool[command](m);
+  const report = {
+    outcome: result.outcome,
+    releaseId: result.releaseId,
+    services: result.changes || result.services,
+    ...(result.token ? { approvalToken: result.token } : {}),
+  };
+  console.log(JSON.stringify(report));
+  if (result.activationFailed) process.exitCode = 1;
+}
+module.exports = {
+  createTool,
+  validateManifest,
+  validateConfigs,
+  hash,
+  containerRecord,
+  containerFingerprint,
+  networkFingerprint,
+  volumeFingerprint,
+  caddyPolicy,
+  acquireLocks,
+  loadManifest,
+  composeArgs,
+  sanitizedEnvironment,
+  runtimeModel,
+  mutationProcess,
+  validateAncestors,
+  regular,
+  readProtected,
+  privateDirectory,
+  fencePath,
+  ReleaseError,
+};
+if (require.main === module) {
+  try {
+    main(process.argv.slice(2));
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        outcome: 'BLOCKED',
+        code:
+          error instanceof ReleaseError
+            ? error.code
+            : 'VALIDATION_OR_IO_FAILED',
+        detail:
+          'No raw Docker output or configuration is logged. Inspect protected release receipt before recovery.',
+      }),
+    );
+    process.exitCode = 1;
+  }
+}

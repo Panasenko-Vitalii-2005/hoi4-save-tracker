@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 1,
+  "releaseId": "example-new",
+  "sourceRevisions": {
+    "backend": "REPLACE_40_HEX",
+    "frontend": "REPLACE_40_HEX",
+    "operations": "REPLACE_40_HEX"
+  },
+  "docker": {
+    "context": "default",
+    "endpoint": "unix:///var/run/docker.sock",
+    "daemonId": "REPLACE_ENGINE_ID"
+  },
+  "compose": {
+    "project": "example-alpha",
+    "projectDirectory": "/srv/example-checkout",
+    "envFile": {
+      "path": "/srv/example-checkout/.env.private-alpha",
+      "sha256": "REPLACE_SHA256"
+    },
+    "baselineFiles": [
+      {
+        "role": "base",
+        "path": "/srv/example-checkout/docker-compose.yml",
+        "sha256": "REPLACE_SHA256"
+      },
+      {
+        "role": "privateAlpha",
+        "path": "/srv/example-checkout/docker-compose.private-alpha.yml",
+        "sha256": "REPLACE_SHA256"
+      },
+      {
+        "role": "releaseBase",
+        "path": "/srv/example-ops/release-base.yml",
+        "sha256": "REPLACE_SHA256"
+      },
+      {
+        "role": "releaseImages",
+        "path": "/srv/example-ops/previous-images.yml",
+        "sha256": "REPLACE_SHA256"
+      },
+      {
+        "role": "proxy",
+        "path": "/srv/example-ops/docker-compose.private-alpha.proxy.yml",
+        "sha256": "REPLACE_SHA256"
+      }
+    ],
+    "candidateFiles": [
+      {
+        "role": "base",
+        "path": "/srv/example-checkout/docker-compose.yml",
+        "sha256": "REPLACE_SHA256"
+      },
+      {
+        "role": "privateAlpha",
+        "path": "/srv/example-checkout/docker-compose.private-alpha.yml",
+        "sha256": "REPLACE_SHA256"
+      },
+      {
+        "role": "releaseBase",
+        "path": "/srv/example-ops/release-base.yml",
+        "sha256": "REPLACE_SHA256"
+      },
+      {
+        "role": "releaseImages",
+        "path": "/srv/example-ops/candidate-images.yml",
+        "sha256": "REPLACE_SHA256"
+      },
+      {
+        "role": "proxy",
+        "path": "/srv/example-ops/docker-compose.private-alpha.proxy.yml",
+        "sha256": "REPLACE_SHA256"
+      }
+    ],
+    "baselineConfigSha256": "REPLACE_SHA256",
+    "candidateConfigSha256": "REPLACE_SHA256"
+  },
+  "images": {
+    "backend": {
+      "reference": "example/backend@sha256:REPLACE_DIGEST",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "previousReference": "example/backend@sha256:REPLACE_PREVIOUS_DIGEST",
+      "previousImageId": "sha256:REPLACE_PREVIOUS_IMAGE_ID"
+    },
+    "frontend": {
+      "reference": "example/frontend@sha256:REPLACE_DIGEST",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "previousReference": "example/frontend@sha256:REPLACE_PREVIOUS_DIGEST",
+      "previousImageId": "sha256:REPLACE_PREVIOUS_IMAGE_ID"
+    }
+  },
+  "services": ["backend"],
+  "baselineContainers": {
+    "backend": {
+      "id": "REPLACE_CONTAINER_ID",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "configurationSha256": "REPLACE_SHA256",
+      "startedAt": "REPLACE_STARTED_AT",
+      "restartCount": 0,
+      "status": "running",
+      "exitCode": 0
+    },
+    "frontend": {
+      "id": "REPLACE_CONTAINER_ID",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "configurationSha256": "REPLACE_SHA256",
+      "startedAt": "REPLACE_STARTED_AT",
+      "restartCount": 0,
+      "status": "running",
+      "exitCode": 0
+    },
+    "edge": {
+      "id": "REPLACE_CONTAINER_ID",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "configurationSha256": "REPLACE_SHA256",
+      "startedAt": "REPLACE_STARTED_AT",
+      "restartCount": 0,
+      "status": "running",
+      "exitCode": 0
+    },
+    "postgres": {
+      "id": "REPLACE_CONTAINER_ID",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "configurationSha256": "REPLACE_SHA256",
+      "startedAt": "REPLACE_STARTED_AT",
+      "restartCount": 0,
+      "status": "running",
+      "exitCode": 0
+    },
+    "migrate": {
+      "id": "REPLACE_CONTAINER_ID",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "configurationSha256": "REPLACE_SHA256",
+      "startedAt": "REPLACE_STARTED_AT",
+      "restartCount": 0,
+      "status": "exited",
+      "exitCode": 0
+    }
+  },
+  "infrastructure": {
+    "networks": {
+      "application": { "id": "REPLACE_NETWORK_ID", "sha256": "REPLACE_SHA256" },
+      "database": { "id": "REPLACE_NETWORK_ID", "sha256": "REPLACE_SHA256" },
+      "proxy_link": { "id": "REPLACE_NETWORK_ID", "sha256": "REPLACE_SHA256" }
+    },
+    "volumes": {
+      "analysis-history": {
+        "name": "example-alpha_analysis-history",
+        "sha256": "REPLACE_SHA256"
+      },
+      "postgres-data": {
+        "name": "example-alpha_postgres-data",
+        "sha256": "REPLACE_SHA256"
+      },
+      "caddy-data": {
+        "name": "example-alpha_caddy-data",
+        "sha256": "REPLACE_SHA256"
+      },
+      "caddy-config": {
+        "name": "example-alpha_caddy-config",
+        "sha256": "REPLACE_SHA256"
+      }
+    }
+  },
+  "security": {
+    "edgeIpv4": "10.253.250.2",
+    "subnet": "10.253.250.0/28",
+    "dynamicRange": "10.253.250.8/29",
+    "basicAuth": false,
+    "caddyFile": {
+      "path": "/srv/example-checkout/deploy/private-alpha/Caddyfile",
+      "sha256": "REPLACE_SHA256"
+    },
+    "adaptedConfigSha256": "REPLACE_SHA256",
+    "activeConfigSha256": "REPLACE_SHA256"
+  },
+  "migration": {
+    "decision": "compatible-no-migrations",
+    "evidence": "REPLACE_REVIEW_RECORD_ID",
+    "rollbackCompatible": true
+  },
+  "rollback": { "releaseId": "example-previous" },
+  "locks": {
+    "deployment": "/srv/example-ops/deployment.lock",
+    "historyBackup": "/var/backups/example/analysis-history/.backup.lock"
+  },
+  "stateDirectory": "/srv/example-ops/receipts"
+}

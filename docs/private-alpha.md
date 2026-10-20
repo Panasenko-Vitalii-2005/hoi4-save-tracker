@@ -83,6 +83,12 @@ Confirm before starting that only the `edge` service publishes ports, backend us
 
 ## Deploy and verify
 
+> **Initial provisioning only — not routine production release commands.** The
+> post-hardening VPS requires its complete five-file context and retained release
+> images. Do not run the two-file build/up or recreation examples below there.
+> Use the [manifest-driven application release workflow](application-release-workflow.md)
+> for subsequent application releases; preserve the customized Caddyfile.
+
 Start the profile:
 
 ```bash
@@ -759,7 +765,9 @@ docker compose --env-file .env.private-alpha -f docker-compose.yml -f docker-com
   -v "/srv/hoi4-backups/$STAMP:/backup" \
   backend sh -c 'tar -C /app/data -czf /backup/analysis-history.tar.gz .'
 
-docker compose --env-file .env.private-alpha -f docker-compose.yml -f docker-compose.private-alpha.yml up -d
+# Legacy provisioning example intentionally omitted here: a two-file stack up
+# would discard current production release/proxy overrides. Resume only the
+# original explicitly stopped containers under the reviewed recovery procedure.
 ```
 
 Record checksums and copy the backup off the VPS. The ignored `.env.private-alpha` is also required to operate the deployment and should be stored separately in an appropriately protected secret backup.

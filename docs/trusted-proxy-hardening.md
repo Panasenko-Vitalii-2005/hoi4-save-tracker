@@ -118,11 +118,17 @@ credentials or allowlist identities.
    Independent attribution must be verified through the actual edge; readiness
    and two below-limit requests alone do not prove separate buckets. Never install
    the test fixture's identity endpoint in production or flood production.
-7. Check installed backup/deployment invocations. The tracked history backup uses
-   `stop`/`start`, which retains container networking; any caller using `up` must
-   preserve the full overlay order. Do not change backup behavior casually.
+7. Check installed backup/deployment invocations. The corrected history backup uses
+   direct Docker stop/start on its captured original container, retaining networking;
+   any caller using `up` must preserve the full overlay order. Do not change
+   backup behavior casually.
 
 ## Rollback
+
+This section is **proxy removal**, not normal application release rollback.
+[Application releases and scoped rollback](application-release-workflow.md) retain
+the five-file post-hardening topology and exact `/32`. Do not remove the overlay
+when rolling back a backend/frontend image.
 
 Preserve a protected copy of the original Caddyfile/env settings/override order
 before deployment. On a separately authorized rollback, restore the original API

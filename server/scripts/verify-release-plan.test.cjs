@@ -1,0 +1,457 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { fixture, id, image } = require('./release-test-fixture.cjs');
+const {
+  validateManifest,
+  createTool,
+  ReleaseError,
+  sanitizedEnvironment,
+} = require('./verify-release-plan.cjs');
+const upCalls = (f) => f.calls.filter((c) => c.includes('up'));
+function use(t, services) {
+  const f = fixture(services);
+  t.after(f.cleanup);
+  return f;
+}
+function rejectsPlan(t, mutate, code) {
+  const f = use(t);
+  mutate(f);
+  assert.throws(
+    () => f.tool.plan(f.manifest),
+    code ? { message: code } : undefined,
+  );
+  assert.equal(upCalls(f).length, 0);
+}
+test('read-only plan validates five ordered files and emits no receipt', (t) => {
+  const f = use(t);
+  const p = f.tool.plan(f.manifest);
+  assert.deepEqual(p.changes, ['backend']);
+  assert.match(p.token, /^[a-f0-9]{64}$/);
+  assert.deepEqual(fs.readdirSync(f.manifest.stateDirectory), []);
+});
+test('missing/reordered proxy, extra file and unexpected manifest fields are rejected', (t) => {
+  for (const mutate of [
+    (m) => m.compose.candidateFiles.pop(),
+    (m) => m.compose.candidateFiles.reverse(),
+    (m) => m.compose.candidateFiles.push(m.compose.candidateFiles[0]),
+    (m) => {
+      m.password = 'must-not-be-logged';
+    },
+  ]) {
+    const f = use(t);
+    mutate(f.manifest);
+    assert.throws(() => validateManifest(f.manifest));
+  }
+});
+test('missing and modified files fail before Docker mutation', (t) => {
+  rejectsPlan(
+    t,
+    (f) => fs.writeFileSync(f.manifest.compose.candidateFiles[3].path, 'drift'),
+    'FILE_DRIFT',
+  );
+  rejectsPlan(t, (f) =>
+    fs.unlinkSync(f.manifest.compose.candidateFiles[3].path),
+  );
+});
+for (const [name, mutate] of [
+  [
+    'CIDR',
+    (f) => {
+      f.after.services.backend.environment.HOI4_TRUSTED_PROXY_CIDRS =
+        '10.253.241.0/28';
+    },
+  ],
+  [
+    'upstream',
+    (f) => {
+      f.after.services.edge.environment.HOI4_BACKEND_UPSTREAM = 'backend:3001';
+    },
+  ],
+  [
+    'network membership',
+    (f) => {
+      f.after.services.postgres.networks.proxy_link = {};
+    },
+  ],
+  [
+    'environment',
+    (f) => {
+      f.after.services.backend.environment.EXTRA = 'must-not-be-logged';
+    },
+  ],
+  [
+    'port',
+    (f) => {
+      f.after.services.backend.ports = [{ published: '3001', target: 3001 }];
+    },
+  ],
+  [
+    'mount',
+    (f) => {
+      f.after.services.backend.volumes.push({
+        source: '/unexpected',
+        target: '/data',
+      });
+    },
+  ],
+  [
+    'dependency',
+    (f) => {
+      f.after.services.backend.depends_on = { migrate: {} };
+    },
+  ],
+  [
+    'volume definition',
+    (f) => {
+      f.after.volumes.history.name = 'replacement';
+    },
+  ],
+])
+  test(`reject unauthorized ${name} even with updated approved hash`, (t) =>
+    rejectsPlan(t, (f) => {
+      mutate(f);
+      f.refresh();
+    }));
+test('Caddy Basic Auth/header/upstream changes rejected independently', (t) => {
+  for (const mutate of [
+    (f) => {
+      f.caddy.handler = 'authentication';
+    },
+    (f) => {
+      f.caddy.apps.http.servers.fixture.routes[0].handle[0].headers = {};
+    },
+    (f) => {
+      f.caddy.apps.http.servers.fixture.routes[0].handle[0].upstreams[0].dial =
+        'backend:3001';
+    },
+  ])
+    rejectsPlan(t, mutate);
+});
+test('missing image and wrong image ID block plan; mutable refs forbidden', (t) => {
+  rejectsPlan(t, (f) => {
+    f.faults.missingImage = true;
+  });
+  rejectsPlan(
+    t,
+    (f) => {
+      f.faults.wrongImage = true;
+    },
+    'IMAGE_ID_MISMATCH',
+  );
+  rejectsPlan(
+    t,
+    (f) => {
+      f.manifest.images.backend.reference = 'backend:latest';
+    },
+    'IMMUTABLE_IMAGE_REQUIRED',
+  );
+});
+test('target daemon/context mismatch is blocked', (t) => {
+  const f = use(t);
+  const docker = (m, args) =>
+    args[0] === 'info'
+      ? JSON.stringify({ ID: 'wrong-daemon', OSType: 'linux' })
+      : f.docker(m, args);
+  assert.throws(() => createTool({ docker }).plan(f.manifest), {
+    message: 'DOCKER_TARGET_MISMATCH',
+  });
+  const other = (m, args) =>
+    args[0] === 'context'
+      ? JSON.stringify([
+          { Endpoints: { docker: { Host: 'unix:///other.sock' } } },
+        ])
+      : f.docker(m, args);
+  assert.throws(() => createTool({ docker: other }).plan(f.manifest), {
+    message: 'DOCKER_TARGET_MISMATCH',
+  });
+});
+test('schema-required, unknown compatibility and unsafe rollback are blocked', (t) => {
+  for (const mutate of [
+    (m) => {
+      m.migration.decision = 'migration-required';
+    },
+    (m) => {
+      m.migration.rollbackCompatible = false;
+    },
+    (m) => {
+      m.migration.evidence = '';
+    },
+  ]) {
+    const f = use(t);
+    mutate(f.manifest);
+    assert.throws(() => validateManifest(f.manifest), {
+      message: 'SCHEMA_COMPATIBILITY_REQUIRED',
+    });
+  }
+});
+for (const services of [['backend'], ['frontend'], ['backend', 'frontend']])
+  test(`${services.join('+')} activation is scoped; repeats are no-op; rollback scoped`, (t) => {
+    const f = use(t, services);
+    const original = structuredClone(f.containers);
+    const p = f.tool.plan(f.manifest);
+    assert.equal(f.tool.activate(f.manifest, p.token).outcome, 'ACTIVATED');
+    assert.deepEqual(
+      upCalls(f).map((c) => c.at(-1)),
+      services,
+    );
+    for (const c of upCalls(f))
+      assert.deepEqual(c.slice(-11), [
+        'up',
+        '-d',
+        '--no-deps',
+        '--no-build',
+        '--pull',
+        'never',
+        '--force-recreate',
+        '--wait',
+        '--wait-timeout',
+        '90',
+        c.at(-1),
+      ]);
+    for (const s of [
+      'edge',
+      'postgres',
+      'migrate',
+      ...['backend', 'frontend'].filter((s) => !services.includes(s)),
+    ])
+      assert.deepEqual(f.containers[s], original[s]);
+    const again = f.tool.plan(f.manifest);
+    assert.equal(f.tool.activate(f.manifest, again.token).outcome, 'NO_OP');
+    assert.equal(upCalls(f).length, services.length);
+    assert.equal(f.tool.rollback(f.manifest).outcome, 'ROLLED_BACK');
+    assert.deepEqual(
+      upCalls(f).map((c) => c.at(-1)),
+      [...services, ...[...services].reverse()],
+    );
+    assert.equal(f.tool.rollback(f.manifest).outcome, 'NO_OP');
+    const receipt = fs.readFileSync(
+      path.join(f.manifest.stateDirectory, `${f.manifest.releaseId}.json`),
+      'utf8',
+    );
+    assert(!receipt.includes('must-not-be-logged'));
+    assert(!receipt.includes('SYNTHETIC_PASSWORD'));
+  });
+test('authorization forbids edge/migrate and omitted frontend changes', (t) => {
+  rejectsPlan(
+    t,
+    (f) => {
+      f.manifest.services = ['edge'];
+    },
+    'AUTHORIZED_SERVICES',
+  );
+  rejectsPlan(
+    t,
+    (f) => {
+      f.manifest.images.frontend.imageId = image('unauthorized');
+    },
+    'UNAUTHORIZED_IMAGE_CHANGE',
+  );
+});
+test('both deployment and backup lock contention block mutation', (t) => {
+  for (const lock of ['deployment', 'historyBackup']) {
+    const f = use(t);
+    const p = f.tool.plan(f.manifest);
+    const tool = createTool({
+      docker: f.docker,
+      locks: () => {
+        throw new ReleaseError(`LOCK_BLOCKED_${lock}`);
+      },
+    });
+    assert.throws(() => tool.activate(f.manifest, p.token), {
+      message: `LOCK_BLOCKED_${lock}`,
+    });
+    assert.equal(upCalls(f).length, 0);
+  }
+});
+
+test('image-inherited runtime configuration changes are rejected before recreation', (t) => {
+  const f = use(t);
+  const docker = (m, args) => {
+    const result = f.docker(m, args);
+    if (args[0] !== 'image') return result;
+    const values = JSON.parse(result);
+    values[0].Config = {
+      Env: [
+        args[2] === m.images.backend.reference ? 'UNEXPECTED=1' : 'EXPECTED=1',
+      ],
+    };
+    return JSON.stringify(values);
+  };
+  assert.throws(() => createTool({ docker }).plan(f.manifest), {
+    message: 'IMAGE_DEFAULT_CONFIG_CHANGE',
+  });
+  assert.equal(upCalls(f).length, 0);
+});
+
+test('retained image loss blocks rollback without recreating other services', (t) => {
+  const f = use(t);
+  f.tool.activate(f.manifest, f.tool.plan(f.manifest).token);
+  f.faults.missingImage = true;
+  assert.throws(() => f.tool.rollback(f.manifest), {
+    message: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED',
+  });
+  assert.equal(upCalls(f).length, 1);
+});
+
+test('runtime record restarts after successful activation are detected', (t) => {
+  const f = use(t);
+  f.tool.activate(f.manifest, f.tool.plan(f.manifest).token);
+  f.containers.backend.RestartCount++;
+  assert.throws(() => f.tool.plan(f.manifest), {
+    message: 'RELEASE_RUNTIME_DRIFT',
+  });
+});
+test('approval fingerprint rechecked against runtime drift', (t) => {
+  const f = use(t);
+  const p = f.tool.plan(f.manifest);
+  f.containers.backend.State.StartedAt = 'unexpected-restart';
+  assert.throws(() => f.tool.activate(f.manifest, p.token), {
+    message: 'BASELINE_RUNTIME_DRIFT',
+  });
+  assert.equal(upCalls(f).length, 0);
+});
+test('activation failure restores only attempted service; never starts remaining frontend', (t) => {
+  const f = use(t, ['backend', 'frontend']);
+  f.faults.failedActivations = 1;
+  const p = f.tool.plan(f.manifest);
+  const result = f.tool.activate(f.manifest, p.token);
+  assert.equal(result.outcome, 'ROLLED_BACK');
+  assert.equal(result.activationFailed, true);
+  assert.deepEqual(
+    upCalls(f).map((c) => c.at(-1)),
+    ['backend', 'backend'],
+  );
+});
+
+test('a failed candidate that exits and detaches its proxy endpoint is rolled back', (t) => {
+  const f = use(t);
+  f.faults.failedActivations = 1;
+  f.faults.exitedFailure = true;
+  const result = f.tool.activate(f.manifest, f.tool.plan(f.manifest).token);
+  assert.equal(result.outcome, 'ROLLED_BACK');
+  assert.equal(f.containers.backend.State.Running, true);
+  assert.equal(
+    f.containers.backend.Image,
+    f.manifest.images.backend.previousImageId,
+  );
+});
+test('rollback failure stops without escalating or retrying entire stack', (t) => {
+  const f = use(t);
+  f.faults.failedActivations = 1;
+  f.faults.failRollback = true;
+  const p = f.tool.plan(f.manifest);
+  assert.throws(() => f.tool.activate(f.manifest, p.token), {
+    message: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED',
+  });
+  assert.equal(upCalls(f).length, 2);
+});
+test('protected identity, network, volume and runtime configuration drift blocks plan', (t) => {
+  rejectsPlan(
+    t,
+    (f) => {
+      f.containers.migrate.Id = id('replacement');
+    },
+    'PROTECTED_CONTAINER_DRIFT',
+  );
+  rejectsPlan(
+    t,
+    (f) => {
+      f.networks.application.IPAM = {};
+    },
+    'NETWORK_DRIFT',
+  );
+  rejectsPlan(
+    t,
+    (f) => {
+      f.volume.CreatedAt = 'replacement';
+    },
+    'VOLUME_DRIFT',
+  );
+  rejectsPlan(
+    t,
+    (f) => {
+      f.containers.backend.Config.Env.push('UNEXPECTED=1');
+    },
+    'BASELINE_RUNTIME_ENVIRONMENT',
+  );
+});
+
+test('live extra network attachments and alias impersonation are rejected', (t) => {
+  rejectsPlan(
+    t,
+    (f) => {
+      f.containers.backend.NetworkSettings.Networks.unexpected = {};
+    },
+    'RUNTIME_NETWORK_MEMBERSHIP',
+  );
+  rejectsPlan(
+    t,
+    (f) => {
+      f.containers.frontend.NetworkSettings.Networks[
+        `${f.manifest.compose.project}_application`
+      ].Aliases.push('backend-proxy');
+    },
+    'RUNTIME_PROXY_ALIAS',
+  );
+});
+test('post-command protected drift blocks automatic rollback rather than broader mutation', (t) => {
+  const f = use(t);
+  const p = f.tool.plan(f.manifest);
+  const docker = (m, args, ...rest) => {
+    const result = f.docker(m, args, ...rest);
+    if (args.includes('up')) f.containers.postgres.Id = id('foreign-change');
+    return result;
+  };
+  const tool = createTool({ docker, locks: (_m, op) => op() });
+  assert.throws(() => tool.activate(f.manifest, p.token), {
+    message: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED',
+  });
+  assert.equal(upCalls(f).length, 1);
+});
+test('incomplete receipt blocks new activation and rollback needs an owned receipt', (t) => {
+  const f = use(t);
+  assert.throws(() => f.tool.rollback(f.manifest), {
+    message: 'ROLLBACK_RECEIPT_REQUIRED',
+  });
+  f.tool.activate(f.manifest, f.tool.plan(f.manifest).token);
+  const receiptPath = path.join(
+    f.manifest.stateDirectory,
+    `${f.manifest.releaseId}.json`,
+  );
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+  receipt.status = 'activating';
+  fs.writeFileSync(receiptPath, JSON.stringify(receipt));
+  assert.throws(() => f.tool.plan(f.manifest), {
+    message: 'INCOMPLETE_RELEASE_USE_ROLLBACK',
+  });
+});
+test('CLI error reports are sanitized and ambient interpolation overrides removed', (t) => {
+  const f = use(t);
+  f.manifest.password = 'must-not-be-logged';
+  const file = path.join(f.root, 'manifest.json');
+  fs.writeFileSync(file, JSON.stringify(f.manifest), { mode: 0o600 });
+  let output;
+  try {
+    execFileSync(
+      process.execPath,
+      [path.join(__dirname, 'verify-release-plan.cjs'), 'plan', file],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+  } catch (e) {
+    output = e.stderr;
+  }
+  assert(output.includes('BLOCKED'));
+  assert(!output.includes('must-not-be-logged'));
+  const prior = process.env.HOI4_TRUSTED_PROXY_CIDRS;
+  process.env.HOI4_TRUSTED_PROXY_CIDRS = 'spoof';
+  try {
+    assert.equal(sanitizedEnvironment().HOI4_TRUSTED_PROXY_CIDRS, undefined);
+  } finally {
+    if (prior === undefined) delete process.env.HOI4_TRUSTED_PROXY_CIDRS;
+    else process.env.HOI4_TRUSTED_PROXY_CIDRS = prior;
+  }
+});

@@ -1,0 +1,584 @@
+/* Opt-in LOCAL Docker rehearsal. No pulls/builds/deletions, production data or DB. */
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const {
+  createTool,
+  hash,
+  containerRecord,
+  networkFingerprint,
+  volumeFingerprint,
+  sanitizedEnvironment,
+} = require('./verify-release-plan.cjs');
+const { range } = require('./verify-trusted-proxy-compose.cjs');
+const repo = path.resolve(__dirname, '../..');
+const project = `hoi4-release-test-${randomUUID().slice(0, 8)}`;
+let phase = 'preflight';
+let created = false;
+let root;
+let m;
+const context =
+  process.env.DOCKER_CONTEXT ||
+  execFileSync('docker', ['context', 'show'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  }).trim();
+function docker(_m, args, timeout = 120000, input) {
+  const output = execFileSync('docker', ['--context', context, ...args], {
+    encoding: 'utf8',
+    env: sanitizedEnvironment(),
+    windowsHide: true,
+    input,
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    timeout,
+    maxBuffer: 32 * 1024 * 1024,
+  }).trim();
+  // Docker Desktop reports equivalent bind sources as Windows paths or its
+  // Linux host-mount paths depending on create/recreate. Normalize ONLY this
+  // test adapter, not the production Linux deployment boundary.
+  if (process.platform === 'win32' && args[0] === 'inspect') {
+    const source = (s) =>
+      s
+        .replace(
+          /^([A-Za-z]):[\\/]/,
+          (_, drive) => `/run/desktop/mnt/host/${drive.toLowerCase()}/`,
+        )
+        .replaceAll('\\', '/');
+    const values = JSON.parse(output);
+    for (const c of values) {
+      if (c.HostConfig.Binds)
+        c.HostConfig.Binds = c.HostConfig.Binds.map(source);
+      for (const mount of c.Mounts)
+        if (mount.Type === 'bind') mount.Source = source(mount.Source);
+    }
+    return JSON.stringify(values);
+  }
+  return output;
+}
+const json = (args) => JSON.parse(docker(m, args));
+function compose(files, args) {
+  return [
+    'compose',
+    '--project-directory',
+    root,
+    '--project-name',
+    project,
+    '--env-file',
+    m.compose.envFile.path,
+    ...files.flatMap((f) => ['-f', f.path]),
+    ...args,
+  ];
+}
+function write(name, value) {
+  const content = typeof value === 'string' ? value : JSON.stringify(value);
+  const file = path.join(root, name);
+  fs.writeFileSync(file, content, { mode: 0o600 });
+  return { path: file, sha256: hash(content) };
+}
+async function main() {
+  if (
+    process.argv.length !== 5 ||
+    process.argv[2] !== '--run' ||
+    process.argv[3] !== '--expect-daemon' ||
+    !/^[a-zA-Z0-9:-]+$/.test(process.argv[4])
+  ) {
+    console.log(
+      'NOT EXECUTED: use node server/scripts/test-release-docker.cjs --run --expect-daemon <approved-isolated-daemon-ID>',
+    );
+    process.exitCode = 2;
+    return;
+  }
+  const endpoint = json(['context', 'inspect', context])[0].Endpoints.docker
+    .Host;
+  assert.equal(
+    process.platform,
+    'linux',
+    'Run inside the approved isolated Linux VM',
+  );
+  assert(/^unix:\/\/\//.test(endpoint), 'Local Unix endpoint required');
+  const daemon = json(['info', '--format', '{{json .}}']);
+  assert.equal(daemon.OSType, 'linux');
+  assert.equal(
+    daemon.ID,
+    process.argv[4],
+    'Approved isolated daemon ID required',
+  );
+  assert(
+    !/docker-desktop/i.test(daemon.Name) &&
+      !/microsoft|wsl/i.test(os.release()),
+    'Docker Desktop is not an acceptance target',
+  );
+  // A random name is not evidence that a project is unused. Refuse even a
+  // stopped/partially retained fixture collision; never adopt or clean it up.
+  for (const args of [
+    ['ps', '--all', '--quiet'],
+    ['network', 'ls', '--quiet'],
+    ['volume', 'ls', '--quiet'],
+  ])
+    assert.equal(
+      docker(m, [
+        ...args,
+        '--filter',
+        `label=com.docker.compose.project=${project}`,
+      ]),
+      '',
+      'Fresh isolated project required',
+    );
+  const [old] = json(['image', 'inspect', 'node:22-alpine']);
+  // Local development test image is used ONLY as a second Node runtime. Its app
+  // is not started: entrypoint, environment, mounts and command are synthetic.
+  const [next] = json(['image', 'inspect', 'save-tracker-backend-test']);
+  const [edgeImage] = json(['image', 'inspect', 'caddy:2.10-alpine']);
+  assert.notEqual(old.Id, next.Id);
+  assert.deepEqual(
+    next.Config,
+    old.Config,
+    'Fixture candidate must change content only, not image defaults',
+  );
+  const allNetworks = json([
+    'network',
+    'inspect',
+    ...docker(m, ['network', 'ls', '--quiet']).split(/\s+/),
+  ]);
+  const prefix = Array.from({ length: 24 }, (_, i) => `10.253.${231 + i}`).find(
+    (p) => {
+      const selected = range(`${p}.0/24`);
+      return allNetworks.every((n) =>
+        (n.IPAM.Config || []).every((a) => {
+          if (!a.Subnet?.includes('.')) return true;
+          const other = range(a.Subnet);
+          return selected[1] < other[0] || other[1] < selected[0];
+        }),
+      );
+    },
+  );
+  assert(prefix, 'No free fixture allocation; stop, do not delete networks');
+  const unrelated = docker(m, ['ps', '--all', '--quiet', '--no-trunc'])
+    .split(/\s+/)
+    .filter(Boolean);
+  const originalNetworks = new Map(
+    allNetworks.map((n) => [n.Id, networkFingerprint(n)]),
+  );
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'hoi4-release-docker-'));
+  fs.chmodSync(root, 0o700);
+  const caddyFile = write(
+    'Caddyfile',
+    '{\n admin off\n}\n:8080 {\n handle /api/* {\n reverse_proxy backend-proxy:3001\n }\n handle {\n reverse_proxy frontend:80\n }\n}\n',
+  );
+  const server = write(
+    'server.cjs',
+    "require('http').createServer((q,s)=>s.end('isolated release fixture')).listen(Number(process.env.PORT),'0.0.0.0'); process.on('SIGTERM',()=>process.exit(0));",
+  );
+  const environment = Object.fromEntries(
+    [...old.Config.Env, ...next.Config.Env].map((v) => {
+      const i = v.indexOf('=');
+      return [v.slice(0, i), v.slice(i + 1)];
+    }),
+  );
+  const nodeService = (port, networks, volumes = []) => ({
+    image: old.Id,
+    entrypoint: ['node'],
+    command: ['/fixture/server.cjs'],
+    working_dir: '/fixture',
+    stop_grace_period: '1s',
+    environment: { ...environment, PORT: String(port) },
+    expose: ['80', '3001'],
+    networks,
+    volumes: [
+      {
+        type: 'bind',
+        source: server.path,
+        target: '/fixture/server.cjs',
+        read_only: true,
+      },
+      { type: 'bind', source: __dirname, target: '/tool', read_only: true },
+      ...volumes,
+    ],
+    healthcheck: {
+      test: [
+        'CMD',
+        'node',
+        '-e',
+        `fetch('http://127.0.0.1:${port}/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))`,
+      ],
+      interval: '1s',
+      timeout: '2s',
+      retries: 20,
+    },
+  });
+  const base = {
+    services: {
+      backend: nodeService(
+        3001,
+        ['application', 'database'],
+        ['history:/app/data'],
+      ),
+      frontend: nodeService(80, ['application']),
+      edge: {
+        image: edgeImage.Id,
+        command: [
+          'caddy',
+          'run',
+          '--config',
+          '/etc/caddy/Caddyfile',
+          '--adapter',
+          'caddyfile',
+        ],
+        networks: ['application'],
+        volumes: [
+          {
+            type: 'bind',
+            source: caddyFile.path,
+            target: '/etc/caddy/Caddyfile',
+            read_only: true,
+          },
+          'caddy-config:/config',
+        ],
+      },
+      postgres: {
+        image: old.Id,
+        entrypoint: ['node'],
+        command: [
+          '-e',
+          "setInterval(()=>{},100000);process.on('SIGTERM',()=>process.exit(0))",
+        ],
+        networks: ['database'],
+        volumes: ['db:/fixture-db'],
+      },
+      migrate: {
+        image: old.Id,
+        entrypoint: ['node'],
+        command: ['-e', 'process.exit(0)'],
+        networks: ['database'],
+        restart: 'no',
+      },
+    },
+    // Explicit disjoint fixture ranges avoid consuming Docker's default pools
+    // on each retained rehearsal. The whole /24 was collision-checked above.
+    networks: {
+      application: { ipam: { config: [{ subnet: `${prefix}.16/28` }] } },
+      database: {
+        internal: true,
+        ipam: { config: [{ subnet: `${prefix}.32/28` }] },
+      },
+    },
+    volumes: { history: {}, db: {}, 'caddy-config': {} },
+  };
+  const files = [
+    write('docker-compose.yml', base),
+    write('docker-compose.private-alpha.yml', {}),
+    write('release-base.json', {}),
+    write('previous-images.json', {
+      services: { backend: { image: old.Id }, frontend: { image: old.Id } },
+    }),
+    write(
+      'docker-compose.private-alpha.proxy.yml',
+      fs.readFileSync(
+        path.join(repo, 'docker-compose.private-alpha.proxy.yml'),
+        'utf8',
+      ),
+    ),
+  ].map((f, i) => ({
+    role: ['base', 'privateAlpha', 'releaseBase', 'releaseImages', 'proxy'][i],
+    ...f,
+  }));
+  const candidate = structuredClone(files);
+  candidate[3] = {
+    role: 'releaseImages',
+    ...write('candidate-images.json', {
+      services: { backend: { image: next.Id }, frontend: { image: old.Id } },
+    }),
+  };
+  const envFile = write(
+    'private.env',
+    `HOI4_PROXY_LINK_SUBNET=${prefix}.0/28\nHOI4_PROXY_LINK_DYNAMIC_RANGE=${prefix}.8/29\nHOI4_PROXY_EDGE_IPV4=${prefix}.2\n`,
+  );
+  m = { compose: { envFile, baselineFiles: files } };
+  phase = 'isolated fixture startup';
+  created = true;
+  // This is an inert process.exit(0) fixture, not a database migration. Do not
+  // include an exited job in --wait's running-service health contract.
+  docker(
+    m,
+    compose(files, [
+      'up',
+      '-d',
+      '--no-deps',
+      '--no-build',
+      '--pull',
+      'never',
+      'migrate',
+    ]),
+  );
+  docker(
+    m,
+    compose(files, [
+      'up',
+      '-d',
+      '--no-deps',
+      '--no-build',
+      '--pull',
+      'never',
+      '--wait',
+      '--wait-timeout',
+      '45',
+      'backend',
+      'frontend',
+      'edge',
+      'postgres',
+    ]),
+  );
+  const before = json(compose(files, ['config', '--format', 'json']));
+  const after = json(compose(candidate, ['config', '--format', 'json']));
+  const ids = docker(m, [
+    'ps',
+    '--all',
+    '--quiet',
+    '--no-trunc',
+    '--filter',
+    `label=com.docker.compose.project=${project}`,
+  ]).split(/\s+/);
+  const containers = Object.fromEntries(
+    json(['inspect', ...ids]).map((c) => [
+      c.Config.Labels['com.docker.compose.service'],
+      c,
+    ]),
+  );
+  write('synthetic-baseline-inspect.json', containers);
+  const adapted = json([
+    'exec',
+    containers.edge.Id,
+    'caddy',
+    'adapt',
+    '--config',
+    '/etc/caddy/Caddyfile',
+    '--adapter',
+    'caddyfile',
+  ]);
+  const active = json([
+    'exec',
+    containers.edge.Id,
+    'cat',
+    '/config/caddy/autosave.json',
+  ]);
+  const stateDirectory = path.join(root, 'receipts');
+  fs.mkdirSync(stateDirectory, { mode: 0o700 });
+  m = {
+    schemaVersion: 1,
+    releaseId: 'isolated-new',
+    sourceRevisions: {
+      backend: 'a'.repeat(40),
+      frontend: 'b'.repeat(40),
+      operations: 'c'.repeat(40),
+    },
+    docker: { context, endpoint, daemonId: daemon.ID },
+    compose: {
+      project,
+      projectDirectory: root,
+      envFile,
+      baselineFiles: files,
+      candidateFiles: candidate,
+      baselineConfigSha256: hash(before),
+      candidateConfigSha256: hash(after),
+    },
+    images: {
+      backend: {
+        reference: next.Id,
+        imageId: next.Id,
+        previousReference: old.Id,
+        previousImageId: old.Id,
+      },
+      frontend: {
+        reference: old.Id,
+        imageId: old.Id,
+        previousReference: old.Id,
+        previousImageId: old.Id,
+      },
+    },
+    services: ['backend'],
+    baselineContainers: Object.fromEntries(
+      Object.entries(containers).map(([s, c]) => [s, containerRecord(c)]),
+    ),
+    infrastructure: {
+      networks: Object.fromEntries(
+        Object.entries(before.networks).map(([name, spec]) => {
+          const [n] = json(['network', 'inspect', spec.name]);
+          return [name, { id: n.Id, sha256: networkFingerprint(n) }];
+        }),
+      ),
+      volumes: Object.fromEntries(
+        Object.entries(before.volumes).map(([name, spec]) => {
+          const [v] = json(['volume', 'inspect', spec.name]);
+          return [name, { name: v.Name, sha256: volumeFingerprint(v) }];
+        }),
+      ),
+    },
+    security: {
+      edgeIpv4: `${prefix}.2`,
+      subnet: `${prefix}.0/28`,
+      dynamicRange: `${prefix}.8/29`,
+      basicAuth: false,
+      caddyFile,
+      adaptedConfigSha256: hash(adapted),
+      activeConfigSha256: hash(active),
+    },
+    migration: {
+      decision: 'compatible-no-migrations',
+      evidence: 'synthetic-no-database',
+      rollbackCompatible: true,
+    },
+    rollback: { releaseId: 'isolated-old' },
+    locks: {
+      deployment: write('deployment.lock', '').path,
+      historyBackup: write('backup.lock', '').path,
+    },
+    stateDirectory,
+  };
+  phase = 'Linux flock primitive';
+  const lockTest = `const fs=require('fs'),a=require('/tool/verify-release-plan.cjs'); const d=fs.mkdtempSync('/tmp/release-lock-'); fs.chmodSync(d,448); for(const n of ['a','b','c'])fs.writeFileSync(d+'/'+n,'',{mode:384}); const m={locks:{deployment:d+'/a',historyBackup:d+'/b'}}; a.acquireLocks(m,()=>{for(const locks of [m.locks,{deployment:d+'/c',historyBackup:d+'/b'}]){let blocked=false;try{a.acquireLocks({locks},()=>{})}catch(e){blocked=e.code==='LOCK_BLOCKED'}if(!blocked)throw Error('lock not held')}}); a.acquireLocks(m,()=>{}); console.log('PASS Linux deployment/backup flock contention and release');`;
+  console.log(
+    docker(m, ['exec', containers.backend.Id, 'node', '-e', lockTest]),
+  );
+  // Windows host cannot flock Linux backup files. Orchestration runs on the host
+  // against real Docker; only this lock adapter is doubled, separately tested above.
+  const tool = createTool({ docker, locks: (_m, op) => op() });
+  phase = 'real release planning';
+  const plan = tool.plan(m);
+  assert.deepEqual(plan.changes, ['backend']);
+  phase = 'real backend activation';
+  assert.equal(tool.activate(m, plan.token).outcome, 'ACTIVATED');
+  assert.equal(tool.activate(m, tool.plan(m).token).outcome, 'NO_OP');
+  assert(
+    docker(m, [
+      'exec',
+      containers.edge.Id,
+      'wget',
+      '-qO-',
+      'http://localhost:8080/api/health',
+    ]).includes('isolated release fixture'),
+  );
+  assert(
+    docker(m, [
+      'exec',
+      containers.edge.Id,
+      'wget',
+      '-qO-',
+      'http://localhost:8080/',
+    ]).includes('isolated release fixture'),
+  );
+  phase = 'real scoped rollback';
+  assert.equal(tool.rollback(m).outcome, 'ROLLED_BACK');
+  const freshRecords = () =>
+    Object.fromEntries(
+      json([
+        'inspect',
+        ...docker(m, [
+          'ps',
+          '--all',
+          '--quiet',
+          '--no-trunc',
+          '--filter',
+          `label=com.docker.compose.project=${project}`,
+        ]).split(/\s+/),
+      ]).map((c) => [
+        c.Config.Labels['com.docker.compose.service'],
+        containerRecord(c),
+      ]),
+    );
+  phase = 'real frontend activation and rollback';
+  m = structuredClone(m);
+  m.releaseId = 'isolated-frontend';
+  m.services = ['frontend'];
+  m.baselineContainers = freshRecords();
+  m.images.backend = {
+    reference: old.Id,
+    imageId: old.Id,
+    previousReference: old.Id,
+    previousImageId: old.Id,
+  };
+  m.images.frontend = {
+    reference: next.Id,
+    imageId: next.Id,
+    previousReference: old.Id,
+    previousImageId: old.Id,
+  };
+  m.compose.candidateFiles[3] = {
+    role: 'releaseImages',
+    ...write('candidate-frontend.json', {
+      services: { backend: { image: old.Id }, frontend: { image: next.Id } },
+    }),
+  };
+  m.compose.candidateConfigSha256 = hash(
+    json(compose(m.compose.candidateFiles, ['config', '--format', 'json'])),
+  );
+  assert.equal(tool.activate(m, tool.plan(m).token).outcome, 'ACTIVATED');
+  assert.equal(tool.rollback(m).outcome, 'ROLLED_BACK');
+  phase = 'real scoped automatic rollback with injected post-up error';
+  m.releaseId = 'isolated-failure';
+  m.baselineContainers = freshRecords();
+  let injected = false;
+  const failing = createTool({
+    locks: (_m, op) => op(),
+    docker: (manifest, args, timeout, input) => {
+      const result = docker(manifest, args, timeout, input);
+      if (
+        !injected &&
+        args.includes('up') &&
+        args.includes(m.compose.candidateFiles[3].path)
+      ) {
+        injected = true;
+        throw Error('synthetic post-up failure');
+      }
+      return result;
+    },
+  });
+  const failed = failing.activate(m, failing.plan(m).token);
+  assert.equal(failed.outcome, 'ROLLED_BACK');
+  assert.equal(failed.activationFailed, true);
+  for (const [nid, fingerprint] of originalNetworks)
+    assert.equal(
+      networkFingerprint(json(['network', 'inspect', nid])[0]),
+      fingerprint,
+    );
+  for (const cid of unrelated) assert.equal(json(['inspect', cid])[0].Id, cid);
+  console.log(
+    'PASS real isolated backend/frontend activation, repeated no-op, explicit and injected-failure rollback, Caddy routing and retained infrastructure (host lock adapter doubled)',
+  );
+}
+main()
+  .catch((error) => {
+    console.error(
+      `FAIL release Docker rehearsal (${phase}; ${/^[A-Z_]+$/.test(error.code || '') ? error.code : 'CHECK_FAILED'}); raw diagnostics suppressed`,
+    );
+    process.exitCode = 1;
+  })
+  .finally(() => {
+    if (created && m?.compose?.baselineFiles) {
+      try {
+        docker(
+          m,
+          compose(m.compose.baselineFiles, [
+            'stop',
+            'backend',
+            'frontend',
+            'edge',
+            'postgres',
+          ]),
+        );
+      } catch {
+        console.error('Fixture stop failed; inspect retained project manually');
+        process.exitCode = 1;
+      }
+    } else if (created)
+      console.error(
+        'Fixture startup incomplete; inspect retained project manually',
+      );
+    if (root)
+      console.log(
+        `Retained LOCAL project ${project} and fixture files ${root}; no cleanup/pruning performed (only scoped Compose application replacements)`,
+      );
+  });

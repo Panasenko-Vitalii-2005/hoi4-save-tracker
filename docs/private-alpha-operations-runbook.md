@@ -44,8 +44,11 @@ has been declared, and the original data has been preserved.
 
 ## Start an operator session
 
-Run these commands from one shell. They define the exact production Compose
-context without reading or printing either environment file:
+For read-only diagnosis, the October 16 post-hardening production context is below.
+Reverify these paths against the operator record; do not use this array for an
+unreviewed stack activation. Routine application releases now use the
+[manifest-driven workflow](application-release-workflow.md), not the untracked
+legacy deployment script.
 
 ```bash
 PROJECT_DIR=/home/vitalii/hoi4-save-tracker
@@ -53,9 +56,13 @@ cd -- "$PROJECT_DIR"
 compose=(
   sudo docker compose
   --project-directory "$PROJECT_DIR"
+  --project-name hoi4-save-tracker-alpha
   --env-file "$PROJECT_DIR/.env.private-alpha"
   -f "$PROJECT_DIR/docker-compose.yml"
   -f "$PROJECT_DIR/docker-compose.private-alpha.yml"
+  -f /home/vitalii/hoi4-release-d6579d3.compose.yml
+  -f /home/vitalii/hoi4-release-39b8f13.compose.yml
+  -f /home/vitalii/hoi4-proxy-stage1-c5d7523/docker-compose.private-alpha.proxy.yml
 )
 ```
 
@@ -63,8 +70,7 @@ compose=(
 
 For client-IP attribution and abuse-protection enablement, follow
 [trusted proxy hardening](trusted-proxy-hardening.md). Its additive proxy overlay
-must follow all actual release overrides; do not substitute the two-file example
-above for an operator's complete invocation. Preserve the deliberate Caddyfile
+must follow all actual release overrides. Preserve the deliberate Caddyfile
 customization, existing image pins, networks and volumes. Establishing the link
 requires separately authorized backend/edge recreation, not a stack-wide restart.
 
@@ -264,19 +270,20 @@ First inspect `ps`, the service logs, disk/memory, and dependency health. If the
 existing container merely stopped and the cause is understood:
 
 ```bash
-"${compose[@]}" start postgres
-"${compose[@]}" ps postgres
-"${compose[@]}" start backend frontend edge
 "${compose[@]}" ps --all
+# After verifying the exact original container, its labels and dependencies,
+# obtain separate recovery approval before a direct, dependency-free start:
+# docker container start VERIFIED_FULL_CONTAINER_ID
 curl --silent --show-error --fail --max-time 5 \
   https://62-83-9-235.nip.io/api/readiness
 ```
 
-Start only the affected services. If the container is missing rather than
-stopped, review the current Compose configuration and use
-`"${compose[@]}" up -d SERVICE`; do not add `--force-recreate`, remove volumes,
-or bring down the entire stack unless a separately approved deployment requires
-it. PostgreSQL must be healthy before backend recovery.
+Start only the verified original affected container. Do not use Compose start
+to resume backend: it can start migration dependencies. If the container is
+missing, stop and obtain a separately reviewed recovery plan with the full
+five-file context, retained images and service-scoped safeguards; a generic
+`compose up` is not recovery approval. The release tool intentionally refuses
+missing baseline containers. PostgreSQL must be healthy before backend recovery.
 
 ### Failed or stopped timer
 
@@ -521,20 +528,20 @@ esac
 
 ## Production Git and deployment safety
 
-Before fetching or updating:
+Read-only source inspection is separate from application release activation:
 
 ```bash
 cd /home/vitalii/hoi4-save-tracker
 git status --short
 git diff -- deploy/private-alpha/Caddyfile
 git diff --name-only
-git fetch origin
-git diff --name-status HEAD..origin/main
-git diff HEAD..origin/main -- deploy/private-alpha/Caddyfile
 ```
 
-The local Caddyfile change that removes Basic Auth is intentional production
-state. If the incoming branch also changes that file, stop and merge it
+Do not fetch/pull or modify the production checkout during release activation.
+Use the [release workflow](application-release-workflow.md) with separately
+prepared images and configuration. Any source/operations update needs its own
+review and authorization. The local Caddyfile change that removes Basic Auth is
+intentional production state. If the incoming branch also changes that file, stop and merge it
 manually. Never use `git reset --hard`, `git clean`, checkout/restore of the
 Caddyfile, or a blind force-copy to make an update pass. After an update, repeat
 `git status` and `git diff` and verify that only documented production overrides
