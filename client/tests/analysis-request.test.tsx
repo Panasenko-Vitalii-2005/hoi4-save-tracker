@@ -264,7 +264,7 @@ describe("analysis request lifecycle", () => {
     await respond(0, result);
     await act(async () => i18n.changeLanguage("ru"));
 
-    expect(container.textContent).toContain("Мобилизационный ресурс");
+    expect(container.textContent).toContain("Личный состав сухопутных сил");
     expect(container.textContent).toContain("Топ-10 стран по оснащению");
     expect(container.textContent).toMatch(/Показать оснащение|Скрыть оснащение/);
     expect(container.textContent).toContain("1 из 1");

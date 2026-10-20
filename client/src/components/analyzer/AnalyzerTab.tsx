@@ -110,6 +110,10 @@ function isSaveBrowserData(
     )
   );
 }
+function formatOverviewNumber(value: number | null | undefined): string {
+  return value != null && Number.isFinite(value) ? value.toLocaleString() : "—";
+}
+
 type SortCol = keyof CountryStats;
 type AnalysisView = AnalysisSection | "economy" | "country-comparison";
 
@@ -900,7 +904,7 @@ export function AnalyzerTab({
         .slice(0, 10),
     [result],
   );
-  const topMobilization = useMemo(
+  const topDeployedManpower = useMemo(
     () =>
       [...(result?.by_country ?? [])]
         .filter((r) => r.manpowerInField > 0)
@@ -1048,13 +1052,15 @@ export function AnalyzerTab({
     [result],
   );
 
-  const SortTh = ({ col, label }: { col: SortCol; label: string }) => (
+  const renderSortHeader = (col: SortCol, label: string) => (
     <th
+      scope="col"
+      aria-sort={sortCol === col ? (sortAsc ? "ascending" : "descending") : undefined}
       className={`sortable${sortCol === col ? (sortAsc ? " sort-asc" : " sort-desc") : ""}`}
-      onClick={() => handleSort(col)}
-      style={{ cursor: "pointer", userSelect: "none" }}
     >
-      {label}
+      <button type="button" className="analyzer-column-sort" onClick={() => handleSort(col)}>
+        {label}<span className="analyzer-sort-indicator" aria-hidden="true" />
+      </button>
     </th>
   );
 
@@ -1672,8 +1678,8 @@ export function AnalyzerTab({
 
               <section className="panel analyzer-chart-panel" style={{ flex: 1, minWidth: 280 }}>
                 <div className="panel-head">
-                  <h3>{t("analysis.overview.mobilization")}</h3>
-                  <div className="micro-copy">{t("analysis.overview.manpowerPools")}</div>
+                  <h3>{t("analysis.overview.deployedManpower")}</h3>
+                  <div className="micro-copy">{t("analysis.overview.topDeployedManpower")}</div>
                 </div>
                 <Suspense
                   fallback={<div style={{ minHeight: 260 }}>{t("analysis.overview.loading")}</div>}
@@ -1683,10 +1689,10 @@ export function AnalyzerTab({
                       {
                         type: "bar",
                         orientation: "h",
-                        x: topMobilization
+                        x: topDeployedManpower
                           .map((r) => r.manpowerInField)
                           .reverse(),
-                        y: topMobilization
+                        y: topDeployedManpower
                           .map((r) => countryFullName(r.tag))
                           .reverse(),
                         marker: { color: "#7a8898", opacity: 0.85 },
@@ -1941,14 +1947,14 @@ export function AnalyzerTab({
               <table className="recent-table analyzer-table">
                 <thead>
                   <tr>
-                    <SortTh col="tag" label={t("common.country")} />
-                    <SortTh col="manpowerInField" label={t("analysis.overview.manpowerMetric")} />
-                    <SortTh col="divisions" label={t("analysis.overview.divisions")} />
-                    <SortTh col="aircraft" label={t("analysis.overview.aircraft")} />
-                    <SortTh col="ships" label={t("analysis.overview.ships")} />
-                    <SortTh col="effectiveMilitaryFactories" label={t("analysis.overview.militaryFactoriesShort")} />
-                    <SortTh col="effectiveCivilianFactories" label={t("analysis.overview.civilianFactoriesShort")} />
-                    <SortTh col="effectiveDockyards" label={t("analysis.overview.dockyards")} />
+                    {renderSortHeader("tag", t("common.country"))}
+                    {renderSortHeader("manpowerInField", t("analysis.overview.manpowerMetric"))}
+                    {renderSortHeader("divisions", t("analysis.overview.divisions"))}
+                    {renderSortHeader("aircraft", t("analysis.overview.aircraft"))}
+                    {renderSortHeader("ships", t("analysis.overview.ships"))}
+                    {renderSortHeader("effectiveMilitaryFactories", t("analysis.overview.militaryFactoriesShort"))}
+                    {renderSortHeader("effectiveCivilianFactories", t("analysis.overview.civilianFactoriesShort"))}
+                    {renderSortHeader("effectiveDockyards", t("analysis.overview.dockyards"))}
                   </tr>
                 </thead>
                 <tbody>
@@ -1961,27 +1967,21 @@ export function AnalyzerTab({
                         <CountryDisplay tag={r.tag} />
                       </td>
                       <td>
-                        {r.manpowerInField
-                          ? r.manpowerInField.toLocaleString()
-                          : "—"}
+                        {formatOverviewNumber(r.manpowerInField)}
                       </td>
                       <td>
-                        {r.divisions ? r.divisions.toLocaleString() : "—"}
+                        {formatOverviewNumber(r.divisions)}
                       </td>
-                      <td>{r.aircraft ? r.aircraft.toLocaleString() : "—"}</td>
-                      <td>{r.ships ? r.ships.toLocaleString() : "—"}</td>
+                      <td>{formatOverviewNumber(r.aircraft)}</td>
+                      <td>{formatOverviewNumber(r.ships)}</td>
                       <td>
-                        {r.effectiveMilitaryFactories
-                          ? r.effectiveMilitaryFactories.toLocaleString()
-                          : "—"}
+                        {formatOverviewNumber(r.effectiveMilitaryFactories)}
                       </td>
                       <td>
-                        {r.effectiveCivilianFactories
-                          ? r.effectiveCivilianFactories.toLocaleString()
-                          : "—"}
+                        {formatOverviewNumber(r.effectiveCivilianFactories)}
                       </td>
                       <td>
-                        {r.effectiveDockyards ? r.effectiveDockyards.toLocaleString() : "—"}
+                        {formatOverviewNumber(r.effectiveDockyards)}
                       </td>
                     </tr>
                   ))}

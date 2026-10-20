@@ -8,6 +8,9 @@
   --accent: #d94f2b;
   --accent-2: #0b7a75;
   --accent-3: #f2a93b;
+  --primary-start: #bb3e1d;
+  --primary-end: #c54e1d;
+  --control-focus: #0b7a75;
   --shadow: 0 20px 60px rgba(67, 47, 19, 0.14);
   --radius-xl: 28px;
   --radius-lg: 22px;
@@ -15,6 +18,7 @@
 }
 
 [data-theme="dark"] {
+  --control-focus: #f2a93b;
   --bg: #141820;
   --paper: rgba(26, 32, 44, 0.88);
   --paper-strong: rgba(30, 36, 50, 0.98);
@@ -243,7 +247,7 @@ h1 {
 }
 
 .button-primary {
-  background: linear-gradient(135deg, var(--accent), #ef7d32);
+  background: linear-gradient(135deg, var(--primary-start), var(--primary-end));
   color: white;
   box-shadow: 0 12px 30px rgba(217, 79, 43, 0.26);
 }
@@ -3339,20 +3343,36 @@ select {
 }
 
 .analyzer-table thead th.sortable {
-  cursor: pointer;
   user-select: none;
   white-space: nowrap;
+}
+
+.analyzer-column-sort {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.analyzer-shell .analyzer-column-sort:focus-visible {
+  outline: 2px solid var(--control-focus);
+  outline-offset: 3px;
 }
 
 .analyzer-table thead th.sortable:hover {
   color: var(--accent);
 }
 
-.analyzer-table thead th.sort-asc::after {
+.analyzer-table thead th.sort-asc .analyzer-sort-indicator::after {
   content: " ▴";
   color: var(--accent);
 }
-.analyzer-table thead th.sort-desc::after {
+.analyzer-table thead th.sort-desc .analyzer-sort-indicator::after {
   content: " ▾";
   color: var(--accent);
 }
@@ -4936,7 +4956,7 @@ button {
 }
 
 .analyzer-shell .button-primary {
-  background: var(--accent);
+  background: var(--primary-start);
   box-shadow: 0 8px 22px rgba(217, 79, 43, 0.22);
 }
 
