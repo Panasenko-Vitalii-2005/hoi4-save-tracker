@@ -838,7 +838,7 @@ describe("Save comparison UI", () => {
     await act(async () =>
       container
         .querySelector<HTMLButtonElement>(
-          '[aria-label="Open analysis Base.hoi4"]',
+          '[aria-label="Open result Base.hoi4"]',
         )!
         .click(),
     );
@@ -880,7 +880,7 @@ describe("Save comparison UI", () => {
     await act(async () =>
       container
         .querySelector<HTMLButtonElement>(
-          '[aria-label="Open analysis Target.hoi4"]',
+          '[aria-label="Open result Target.hoi4"]',
         )!
         .click(),
     );

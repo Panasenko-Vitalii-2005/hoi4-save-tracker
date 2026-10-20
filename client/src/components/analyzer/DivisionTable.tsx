@@ -133,7 +133,7 @@ export const DivisionTable = memo(function DivisionTable({
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Division or template name"
+            placeholder={t("land.divisionSearchPlaceholder")}
           />
         </label>
         <label>
@@ -183,8 +183,7 @@ export const DivisionTable = memo(function DivisionTable({
       </div>
 
       <div className="land-forces-table-count">
-        Showing {filtered.length.toLocaleString()} of{" "}
-        {divisions.length.toLocaleString()} divisions
+        {t("land.showingDivisions", { shown: filtered.length.toLocaleString(), total: divisions.length.toLocaleString() })}
       </div>
       <div className="table-wrap">
         <table className="recent-table land-forces-division-table">
@@ -216,7 +215,7 @@ export const DivisionTable = memo(function DivisionTable({
                   key={key}
                   className={selected ? "selected" : ""}
                   aria-selected={selected}
-                  aria-label={`Inspect ${name}`}
+                  aria-label={t("land.inspectDivision", { name })}
                   tabIndex={0}
                   onClick={() => onSelectDivision(key)}
                   onKeyDown={(event) => {
@@ -262,7 +261,7 @@ export const DivisionTable = memo(function DivisionTable({
       </div>
       {filtered.length === 0 && (
         <div className="land-forces-inner-empty">
-          No divisions match the current filters.
+          {t("land.noMatchingDivisions")}
         </div>
       )}
     </section>

@@ -151,7 +151,7 @@ describe("Country Comparison dashboard and analyzer integration", () => {
   };
   const search = async (value: string) => {
     await act(async () => {
-      const input = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+      const input = container.querySelector<HTMLInputElement>('.country-comparison input[type="search"]')!;
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
@@ -329,6 +329,42 @@ describe("Country Comparison dashboard and analyzer integration", () => {
     expect(select("Country order").value).toBe("name-asc");
     expect(fetch).not.toHaveBeenCalled();
   });
+  test("all comparison preferences survive a full report round trip and regular navigation", async () => {
+    const data = result([...countries(), country("FRA"), country("ITA"), country("JAP")]);
+    await act(async () => root.render(<AnalyzerTab readOnlyResult={data} />));
+    await tab("Country Comparison");
+    for (const { tag } of data.by_country) {
+      if (!checkbox(tag).checked) await act(async () => checkbox(tag).click());
+    }
+    await changeSelect("Chart metric", "effectiveDockyards");
+    await changeSelect("Country order", "value-asc");
+    await search("GER");
+    await act(async () => {
+      container.querySelector<HTMLElement>(".country-comparison-help summary")!.click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const selected = headers();
+    const assertPreferences = () => {
+      expect(headers()).toEqual(selected);
+      expect(headers()).toHaveLength(8);
+      expect(select("Chart metric").value).toBe("effectiveDockyards");
+      expect(select("Country order").value).toBe("value-asc");
+      expect(container.querySelector<HTMLInputElement>('.country-comparison input[type="search"]')!.value).toBe("GER");
+      expect(container.querySelector<HTMLDetailsElement>(".country-comparison-help")!.open).toBe(true);
+    };
+    await act(async () => [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find(button => button.textContent === "View Report")!.click());
+    expect(container.querySelector(".analysis-report")).not.toBeNull();
+    expect(container.querySelector(".country-comparison")).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>(".report-actions button")!.click());
+    assertPreferences();
+    await tab("Overview");
+    await tab("Economy & Trade");
+    await tab("Country Comparison");
+    await act(async () => root.render(<AnalyzerTab readOnlyResult={data} />));
+    assertPreferences();
+    expect(fetch).not.toHaveBeenCalled();
+  });
   test("public shared flow remains locally interactive after its single result request", async () => {
     const publicId = "p".repeat(22);
     vi.mocked(fetch).mockResolvedValue(Response.json(result()));
@@ -362,7 +398,7 @@ describe("Country Comparison dashboard and analyzer integration", () => {
     });
     await act(async () => root.render(<AnalyzerTab />));
     const open = async (name: string) => {
-      await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="Open analysis ${name}"]`)!.click());
+      await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="Open result ${name}"]`)!.click());
       await tab("Country Comparison");
     };
     await open("a.hoi4");
@@ -373,12 +409,26 @@ describe("Country Comparison dashboard and analyzer integration", () => {
     const requests = vi.mocked(fetch).mock.calls.length;
     await act(async () => checkbox("D04").click());
     expect(fetch).toHaveBeenCalledTimes(requests);
+    await search("D04");
+    await act(async () => {
+      container.querySelector<HTMLElement>(".country-comparison-help summary")!.click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await act(async () => [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find(button => button.textContent === "View Report")!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".report-actions button")!.click());
+    expect(select("Country order").value).toBe("name-desc");
+    expect(container.querySelector<HTMLDetailsElement>(".country-comparison-help")!.open).toBe(true);
     await open("a.hoi4");
+    expect(container.querySelector<HTMLInputElement>('.country-comparison input[type="search"]')!.value).toBe("D04");
+    expect(container.querySelector<HTMLDetailsElement>(".country-comparison-help")!.open).toBe(true);
     expect(headers()).not.toContain("GER");
     expect(headers()).toContain("D04");
     expect(select("Chart metric").value).toBe("divisions");
     await open("b.hoi4");
     expect(headers()).toEqual(["DEN", "D04"]);
+    expect(container.querySelector<HTMLInputElement>('.country-comparison input[type="search"]')!.value).toBe("");
+    expect(container.querySelector<HTMLDetailsElement>(".country-comparison-help")!.open).toBe(false);
     expect(select("Chart metric").value).toBe("manpowerInField");
     expect(select("Country order").value).toBe("value-desc");
   });
@@ -401,9 +451,13 @@ describe("Country Comparison dashboard and analyzer integration", () => {
     await analyze();
     await act(async () => removeButton("GER").click());
     await changeSelect("Chart metric", "divisions");
+    await changeSelect("Country order", "value-asc");
+    await search("GER");
     data = result([country("D04")]);
     await analyze();
     expect(headers()).toEqual(["D04"]);
     expect(select("Chart metric").value).toBe("manpowerInField");
+    expect(select("Country order").value).toBe("value-desc");
+    expect(container.querySelector<HTMLInputElement>('.country-comparison input[type="search"]')!.value).toBe("");
   });
 });

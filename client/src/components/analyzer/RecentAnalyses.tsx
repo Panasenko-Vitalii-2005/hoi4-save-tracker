@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { RecentAnalysis } from "@/types";
-import { analyzerUnavailableMessage } from "@/lib/analysis-error";
 import { apiFetch } from "@/lib/api-client";
 import { appLocale, useAppTranslation } from "@/i18n";
 import { AnalysisComparison } from "./AnalysisComparison";
@@ -220,7 +219,7 @@ export function RecentAnalyses({
     hash: string;
     action: "delete" | "pin";
   } | null>(null);
-  const [actionMessage, setActionMessage] = useState("");
+  const [actionMessage, setActionMessage] = useState<{ key: string; count?: number } | null>(null);
   const [storageBusy, setStorageBusy] = useState(false);
   const [shareItem, setShareItem] = useState<RecentAnalysis | null>(null);
   const [knownShares, setKnownShares] = useState<
@@ -283,8 +282,8 @@ export function RecentAnalyses({
           setFailed(true);
           setFailureMessage(
             reachedService
-              ? "Recent analyses could not be loaded. Check the analyzer storage and try again."
-              : analyzerUnavailableMessage(),
+              ? "history.loadFailed"
+              : "analysis.errors.unavailable",
           );
         }
       } finally {
@@ -349,7 +348,7 @@ export function RecentAnalyses({
     mutationInFlight.current = true;
     setMutation({ hash: item.hash, action });
     setLoading(false);
-    setActionMessage("");
+    setActionMessage(null);
     try {
       const response = await apiFetch(
         `/api/analyze/recent/${encodeURIComponent(item.hash)}`,
@@ -367,21 +366,11 @@ export function RecentAnalyses({
         throw new Error("Invalid history response");
       if (mounted.current) {
         setItems(data.items);
-        setActionMessage(
-          action === "delete"
-            ? "Saved analysis deleted."
-            : item.pinned
-              ? "Analysis unpinned."
-              : "Analysis pinned.",
-        );
+        setActionMessage({ key: action === "delete" ? "history.deleted" : item.pinned ? "history.unpinned" : "history.pinned" });
       }
     } catch {
       if (mounted.current)
-        setActionMessage(
-          action === "delete"
-            ? "Could not delete the saved analysis. Please try again."
-            : "Could not update the pin. Please try again.",
-        );
+        setActionMessage({ key: action === "delete" ? "history.deleteFailed" : "history.pinFailed" });
     } finally {
       mutationInFlight.current = false;
       if (mounted.current) setMutation(null);
@@ -418,24 +407,20 @@ export function RecentAnalyses({
             shareItem !== null
           }
           onBusyChange={setStorageBusy}
-          onChanged={(next, message) => {
+          onChanged={(next, deletedCount) => {
             setItems(next);
-            setActionMessage(message);
+            setActionMessage({ key: "storage.deleted", count: deletedCount });
           }}
         />
         {failed && (
           <div className="recovery-notice" role="alert">
             <div>
               <strong>
-                {items.length
-                  ? "Could not refresh recent analyses"
-                  : "Recent analyses unavailable"}
+                {t(items.length ? "history.refreshFailed" : "history.unavailableTitle")}
               </strong>
               <span>
-                {failureMessage}
-                {items.length
-                  ? " The existing list remains available below."
-                  : " You can still analyze saves."}
+                {t(failureMessage)}
+                {t(items.length ? "history.listKept" : "history.canAnalyze")}
               </span>
             </div>
             <button
@@ -505,7 +490,7 @@ export function RecentAnalyses({
               ? mutation.action === "delete"
                 ? t("history.deleting")
                 : t("history.updatingPin")
-              : actionMessage}
+              : actionMessage ? t(actionMessage.key, { count: actionMessage.count, value: actionMessage.count?.toLocaleString(locale) }) : ""}
           </div>
         </div>
         {openError && (
@@ -593,8 +578,8 @@ export function RecentAnalyses({
                           {item.pinned && (
                             <span
                               className="analyzer-recent-pin-state"
-                              aria-label="Pinned analysis"
-                              title="Pinned analysis"
+                              aria-label={t("history.pinnedState")}
+                              title={t("history.pinnedState")}
                             >
                               <RecentIcon name="pin" />
                             </span>
@@ -644,8 +629,8 @@ export function RecentAnalyses({
                           className={`analyzer-recent-result ${item.hasPersistedResult ? "available" : "unavailable"}`}
                           title={
                             item.hasPersistedResult
-                              ? "Saved analysis can be opened."
-                              : "Analyze the original save again to make this result available."
+                              ? t("history.resultAvailableHint")
+                              : t("history.resultUnavailableHint")
                           }
                         >
                           <RecentIcon
@@ -666,7 +651,7 @@ export function RecentAnalyses({
                             <>
                               <button
                                 className="button analyzer-recent-open"
-                                aria-label={`Open analysis ${item.fileName}`}
+                                aria-label={`${t(openingHash === item.hash ? "history.openingShort" : "history.openResult")} ${item.fileName}`}
                                 disabled={
                                   openingHash !== null ||
                                   analyzing ||
@@ -685,7 +670,7 @@ export function RecentAnalyses({
                               </button>
                               <button
                                 className="button button-secondary"
-                                aria-label={`Share analysis ${item.fileName}`}
+                                aria-label={t("history.shareAction", { name: item.fileName })}
                                 disabled={
                                   openingHash !== null ||
                                   analyzing ||
@@ -702,7 +687,7 @@ export function RecentAnalyses({
                           ) : null}
                           <button
                             className="button button-secondary"
-                            aria-label={`${item.pinned ? "Unpin" : "Pin"} analysis ${item.fileName}`}
+                            aria-label={`${t(mutation?.hash === item.hash && mutation.action === "pin" ? "history.updating" : item.pinned ? "history.unpin" : "history.pin")} ${item.fileName}`}
                             aria-pressed={item.pinned === true}
                             disabled={
                               mutation !== null ||
@@ -722,7 +707,7 @@ export function RecentAnalyses({
                           </button>
                           <button
                             className="button button-secondary analyzer-recent-delete"
-                            aria-label={`Delete analysis ${item.fileName}`}
+                            aria-label={`${t(mutation?.hash === item.hash && mutation.action === "delete" ? "history.deleting" : "history.delete")} ${item.fileName}`}
                             disabled={
                               mutation !== null ||
                               storageBusy ||
@@ -776,7 +761,7 @@ export function RecentAnalyses({
               next.delete(shareItem.hash);
               return next;
             });
-            setActionMessage("Public link revoked.");
+            setActionMessage({ key: "history.linkRevoked" });
           }}
         />
       )}

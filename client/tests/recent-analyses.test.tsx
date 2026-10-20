@@ -312,7 +312,7 @@ describe("Recent Analyses", () => {
     expect(headers).not.toContain("Naval losses");
     expect(section().innerHTML).not.toContain(entry.hash);
     expect(section().querySelector("time")?.dateTime).toBe(entry.analyzedAt);
-    expect(section().querySelector('[aria-label^="Open analysis"]')).toBeNull();
+    expect(section().querySelector('[aria-label^="Open result"]')).toBeNull();
     expect(section().textContent).toContain(
       "Original save files are not stored",
     );
@@ -436,7 +436,7 @@ describe("Recent Analyses", () => {
 
   const openButton = () =>
     section().querySelector<HTMLButtonElement>(
-      '[aria-label="Open analysis autosave.hoi4"]',
+      '.analyzer-recent-open[aria-label$="autosave.hoi4"]',
     )!;
   const resultDate = () =>
     container.querySelector(".analyzer-view-date strong")?.textContent;
@@ -458,7 +458,7 @@ describe("Recent Analyses", () => {
       { ...entry, hash: "c".repeat(64), hasPersistedResult: undefined },
     ]);
     expect(
-      section().querySelectorAll('[aria-label^="Open analysis"]'),
+      section().querySelectorAll('[aria-label^="Open result"]'),
     ).toHaveLength(1);
     expect(openButton().textContent).toBe("Open result");
     expect(openButton().disabled).toBe(false);
@@ -758,7 +758,7 @@ describe("Recent Analyses", () => {
   };
   const managedButton = (action: string, name = entry.fileName) =>
     section().querySelector<HTMLButtonElement>(
-      `[aria-label="${action} analysis ${name}"]`,
+      `button[aria-label$="${name}"]:has([data-recent-icon="${action === "Unpin" ? "pin" : action.toLowerCase()}"])`,
     )!;
   const options = [
     {

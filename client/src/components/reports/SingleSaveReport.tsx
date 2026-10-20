@@ -7,6 +7,7 @@ import {
   singleSaveExportFilename,
   type SingleSaveExportContext,
 } from "@/lib/data-export";
+import { useAppTranslation } from "@/i18n";
 import { countryFullName } from "@/lib/utils";
 import { ReportMetric, ReportShell } from "./ReportShell";
 import {
@@ -27,6 +28,7 @@ export function SingleSaveReport({
   context: SingleSaveReportContext;
   onBack: () => void;
 }) {
+  const { t } = useAppTranslation();
   const playerCountry = useMemo(
     () =>
       context.playerCountryTag
@@ -48,21 +50,21 @@ export function SingleSaveReport({
     [result.by_country],
   );
   const reportName = playerCountry
-    ? `${countryFullName(playerCountry.tag)} Save Report`
-    : "Save Analysis Report";
+    ? t("report.single.countryTitle", { country: countryFullName(playerCountry.tag) })
+    : t("report.single.title");
   const countryLabel = playerCountry
     ? `${countryFullName(playerCountry.tag)} (${playerCountry.tag})`
     : null;
 
   return (
     <ReportShell
-      eyebrow="Single save report"
+      eyebrow={t("report.single.eyebrow")}
       title={reportName}
       subtitle={formatReportDate(result.game_date)}
       metadata={
         <>
           {context.fileName && <span>{context.fileName}</span>}
-          {countryLabel && <span>Player country: {countryLabel}</span>}
+          {countryLabel && <span>{t("report.single.playerCountryMetadata", { country: countryLabel })}</span>}
         </>
       }
       onBack={onBack}
@@ -76,47 +78,48 @@ export function SingleSaveReport({
       })}
     >
       <section className="report-section report-introduction">
-        <h2>Snapshot summary</h2>
+        <h2>{t("report.single.summary")}</h2>
         <p>
-          This save records {formatReportNumber(result.active_countries)} active
-          countries, {formatReportNumber(result.totals.divisions)} divisions and{" "}
-          {formatReportNumber(result.totals.manpowerInField, true)} manpower in
-          field on {result.game_date}.
+          {t("report.single.summaryText", {
+            countries: formatReportNumber(result.active_countries),
+            divisions: formatReportNumber(result.totals.divisions),
+            manpower: formatReportNumber(result.totals.manpowerInField, true), date: result.game_date,
+          })}
         </p>
       </section>
 
       <section className="report-section" aria-labelledby="world-overview-title">
         <div className="report-section-heading">
           <div>
-            <span className="eyebrow">Global snapshot</span>
-            <h2 id="world-overview-title">World Overview</h2>
+            <span className="eyebrow">{t("report.single.globalSnapshot")}</span>
+            <h2 id="world-overview-title">{t("report.single.worldOverview")}</h2>
           </div>
         </div>
         <div className="report-metric-grid">
           <ReportMetric
-            label="Active countries"
+            label={t("report.single.activeCountries")}
             value={formatReportNumber(result.active_countries)}
           />
           <ReportMetric
-            label="Divisions"
+            label={t("report.single.divisions")}
             value={formatReportNumber(result.totals.divisions)}
           />
           <ReportMetric
-            label="Manpower in field"
+            label={t("report.single.manpowerInField")}
             value={formatReportNumber(result.totals.manpowerInField, true)}
             exact={formatReportNumber(result.totals.manpowerInField)}
           />
           <ReportMetric
-            label="Aircraft"
+            label={t("report.single.aircraft")}
             value={formatReportNumber(result.totals.aircraft, true)}
             exact={formatReportNumber(result.totals.aircraft)}
           />
           <ReportMetric
-            label="Ships"
+            label={t("report.single.ships")}
             value={formatReportNumber(result.totals.ships)}
           />
           <ReportMetric
-            label="Recorded naval losses"
+            label={t("report.single.navalLosses")}
             value={formatReportNumber(result.navalLosses?.length ?? 0)}
           />
         </div>
@@ -126,29 +129,29 @@ export function SingleSaveReport({
         <div className="report-section-heading">
           <div>
             <span className="eyebrow">
-              {playerCountry ? "Player country" : "Global totals"}
+              {t(playerCountry ? "report.single.playerCountry" : "report.single.globalTotals")}
             </span>
-            <h2 id="industry-title">Industry</h2>
+            <h2 id="industry-title">{t("report.single.industry")}</h2>
           </div>
-          <p>{countryLabel ?? "Player country unavailable"}</p>
+          <p>{countryLabel ?? t("report.single.playerUnavailable")}</p>
         </div>
         <div className="report-metric-grid report-metric-grid-compact">
           <ReportMetric
-            label="Military factories"
+            label={t("report.single.militaryFactories")}
             value={formatReportNumber(
               playerCountry?.effectiveMilitaryFactories ??
                 result.totals.effectiveMilitaryFactories,
             )}
           />
           <ReportMetric
-            label="Civilian factories"
+            label={t("report.single.civilianFactories")}
             value={formatReportNumber(
               playerCountry?.effectiveCivilianFactories ??
                 result.totals.effectiveCivilianFactories,
             )}
           />
           <ReportMetric
-            label="Dockyards"
+            label={t("report.single.dockyards")}
             value={formatReportNumber(
               playerCountry?.effectiveDockyards ??
                 result.totals.effectiveDockyards,
@@ -157,8 +160,7 @@ export function SingleSaveReport({
         </div>
         {!playerCountry && (
           <p className="report-note">
-            Player-country metadata is unavailable, so these values are world
-            totals. No country has been inferred.
+            {t("report.single.worldTotalsNote")}
           </p>
         )}
       </section>
@@ -170,30 +172,30 @@ export function SingleSaveReport({
         >
           <div className="report-section-heading">
             <div>
-              <span className="eyebrow">Current forces</span>
+              <span className="eyebrow">{t("report.single.currentForces")}</span>
               <h2 id="player-military-title">{countryFullName(playerCountry.tag)}</h2>
             </div>
           </div>
           <div className="report-metric-grid">
             <ReportMetric
-              label="Divisions"
+              label={t("report.single.divisions")}
               value={formatReportNumber(playerCountry.divisions)}
             />
             <ReportMetric
-              label="Manpower in field"
+              label={t("report.single.manpowerInField")}
               value={formatReportNumber(playerCountry.manpowerInField, true)}
               exact={formatReportNumber(playerCountry.manpowerInField)}
             />
             <ReportMetric
-              label="Aircraft"
+              label={t("report.single.aircraft")}
               value={formatReportNumber(playerCountry.aircraft)}
             />
             <ReportMetric
-              label="Ships"
+              label={t("report.single.ships")}
               value={formatReportNumber(playerCountry.ships)}
             />
             <ReportMetric
-              label="Calculated war casualties"
+              label={t("report.single.casualties")}
               value={formatReportNumber(
                 playerCountry.calculatedWarCasualtiesTotal,
                 true,
@@ -209,23 +211,23 @@ export function SingleSaveReport({
       <section className="report-section" aria-labelledby="major-countries-title">
         <div className="report-section-heading">
           <div>
-            <span className="eyebrow">Bounded ranking</span>
-            <h2 id="major-countries-title">Major Countries</h2>
+            <span className="eyebrow">{t("report.single.ranking")}</span>
+            <h2 id="major-countries-title">{t("report.single.majorCountries")}</h2>
           </div>
-          <p>Top {majorCountries.length} by manpower in field</p>
+          <p>{t("report.single.topCountries", { count: majorCountries.length })}</p>
         </div>
         <div className="report-table-wrap" role="region" tabIndex={0}>
           <table className="report-table">
             <thead>
               <tr>
-                <th scope="col">Country</th>
-                <th scope="col" className="num">Manpower</th>
-                <th scope="col" className="num">Divisions</th>
-                <th scope="col" className="num">Aircraft</th>
-                <th scope="col" className="num">Ships</th>
-                <th scope="col" className="num">MIL</th>
-                <th scope="col" className="num">CIV</th>
-                <th scope="col" className="num">Dockyards</th>
+                <th scope="col">{t("report.single.country")}</th>
+                <th scope="col" className="num">{t("report.single.manpower")}</th>
+                <th scope="col" className="num">{t("report.single.divisions")}</th>
+                <th scope="col" className="num">{t("report.single.aircraft")}</th>
+                <th scope="col" className="num">{t("report.single.ships")}</th>
+                <th scope="col" className="num">{t("report.single.mil")}</th>
+                <th scope="col" className="num">{t("report.single.civ")}</th>
+                <th scope="col" className="num">{t("report.single.dockyards")}</th>
               </tr>
             </thead>
             <tbody>

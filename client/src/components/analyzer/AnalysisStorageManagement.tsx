@@ -7,7 +7,7 @@ import type {
   AnalysisStorageStatus,
   RecentAnalysis,
 } from "@/types";
-import { useAppTranslation } from "@/i18n";
+import { appLocale, useAppTranslation } from "@/i18n";
 
 type CleanupAction =
   | { kind: "campaign"; campaign: AnalysisStorageCampaign }
@@ -21,26 +21,26 @@ function formatBytes(bytes: number): string {
     value /= 1024;
     index += 1;
   }
-  return `${value.toLocaleString(undefined, {
+  return `${value.toLocaleString(appLocale(), {
     maximumFractionDigits: index === 0 ? 0 : 1,
   })} ${units[index]}`;
 }
 
-function countLabel(value: number, singular: string, plural = `${singular}s`) {
-  return `${value.toLocaleString()} ${value === 1 ? singular : plural}`;
+function countLabel(value: number, key: string, t: ReturnType<typeof useAppTranslation>["t"]) {
+  return t(`storage.${key}`, { count: value, value: value.toLocaleString(appLocale()) });
 }
 
-function campaignName(campaign: AnalysisStorageCampaign): string {
+function campaignName(campaign: AnalysisStorageCampaign, t: ReturnType<typeof useAppTranslation>["t"]): string {
   return campaign.playerCountryTag
     ? formatCountryDisplayName(campaign.playerCountryTag)
-    : "Known campaign";
+    : t("storage.knownCampaign");
 }
 
-function campaignRange(campaign: AnalysisStorageCampaign): string {
+function campaignRange(campaign: AnalysisStorageCampaign, t: ReturnType<typeof useAppTranslation>["t"]): string {
   if (campaign.firstGameDate && campaign.latestGameDate)
     return `${campaign.firstGameDate} → ${campaign.latestGameDate}`;
   return (
-    campaign.firstGameDate ?? campaign.latestGameDate ?? "Date unavailable"
+    campaign.firstGameDate ?? campaign.latestGameDate ?? t("storage.dateUnavailable")
   );
 }
 
@@ -149,10 +149,10 @@ function StorageConfirmationDialog({
         </h2>
         {campaign && (
           <div className="storage-confirm-campaign">
-            <strong>{campaignName(campaign)}</strong>
-            <span>{campaignRange(campaign)}</span>
+            <strong>{campaignName(campaign, t)}</strong>
+            <span>{campaignRange(campaign, t)}</span>
             <span>
-              {countLabel(campaign.analysisCount, "analysis", "analyses")}
+              {countLabel(campaign.analysisCount, "analyses", t)}
             </span>
           </div>
         )}
@@ -161,25 +161,17 @@ function StorageConfirmationDialog({
         </p>
         {action.kind === "unpinned" && (
           <p className="micro-copy">
-            {countLabel(
-              status.pinnedAnalysisCount,
-              "pinned analysis",
-              "pinned analyses",
-            )}{" "}
-            will remain protected.
+            {countLabel(status.pinnedAnalysisCount, "pinnedProtected", t)}
           </p>
         )}
         {shared > 0 && status.shareStatusReliable && (
           <p className="micro-copy">
-            {countLabel(shared, "active public link", "active public links")}{" "}
-            will remain available. Their shared result files stay stored until
-            the links are revoked.
+            {countLabel(shared, "linksRemain", t)}
           </p>
         )}
         {!status.shareStatusReliable && (
           <p className="micro-copy">
-            Public-link status is unavailable. Protected shared result files may
-            remain stored.
+            {t("storage.linkStatusUnavailable")}
           </p>
         )}
         {pinned > 0 && (
@@ -190,8 +182,7 @@ function StorageConfirmationDialog({
               onChange={(event) => setAcknowledgedPins(event.target.checked)}
             />
             <span>
-              I understand this also removes{" "}
-              {countLabel(pinned, "pinned analysis", "pinned analyses")}.
+              {countLabel(pinned, "pinsAcknowledged", t)}
             </span>
           </label>
         )}
@@ -236,7 +227,7 @@ export function AnalysisStorageManagement({
   refreshVersion: number;
   disabled: boolean;
   onBusyChange: (busy: boolean) => void;
-  onChanged: (items: RecentAnalysis[], message: string) => void;
+  onChanged: (items: RecentAnalysis[], deletedCount: number) => void;
 }) {
   const { t } = useAppTranslation();
   const [status, setStatus] = useState<AnalysisStorageStatus | null>(null);
@@ -270,7 +261,7 @@ export function AnalysisStorageManagement({
       } catch {
         if (active)
           setLoadError(
-            "Local storage information could not be loaded. Please try again.",
+            "storage.loadFailed",
           );
       } finally {
         if (active) setLoading(false);
@@ -318,11 +309,11 @@ export function AnalysisStorageManagement({
       setAction(null);
       onChanged(
         value.items,
-        `${countLabel(value.deletedCount, "saved analysis", "saved analyses")} deleted.`,
+        value.deletedCount,
       );
     } catch {
       setActionError(
-        "Stored analyses could not be deleted. Your visible data has been kept; retry when storage is available.",
+        "storage.deleteFailed",
       );
     } finally {
       setBusy(false);
@@ -342,8 +333,8 @@ export function AnalysisStorageManagement({
           <strong>{t("storage.title")}</strong>
           {status ? (
             <span>
-              {countLabel(status.persistedAnalysisCount, "stored result")} ·{" "}
-              {countLabel(status.knownCampaignCount, "known campaign")}
+              {countLabel(status.persistedAnalysisCount, "storedResults", t)} ·{" "}
+              {countLabel(status.knownCampaignCount, "knownCampaigns", t)}
             </span>
           ) : (
             <span>
@@ -369,7 +360,7 @@ export function AnalysisStorageManagement({
         <div className="recovery-notice" role="alert">
           <div>
             <strong>{t("storage.unavailable")}</strong>
-            <span>{loadError}</span>
+            <span>{t(loadError)}</span>
           </div>
           <button
             className="button button-secondary"
@@ -401,7 +392,7 @@ export function AnalysisStorageManagement({
                         key={campaign.campaignId}
                         value={campaign.campaignId}
                       >
-                        {campaignName(campaign)} · {campaignRange(campaign)} ·{" "}
+                        {campaignName(campaign, t)} · {campaignRange(campaign, t)} ·{" "}
                         {campaign.analysisCount.toLocaleString()}
                       </option>
                     ))}
@@ -445,7 +436,7 @@ export function AnalysisStorageManagement({
           action={action}
           status={status}
           busy={busy}
-          error={actionError}
+          error={actionError ? t(actionError) : ""}
           onCancel={() => {
             if (!busy) {
               setAction(null);

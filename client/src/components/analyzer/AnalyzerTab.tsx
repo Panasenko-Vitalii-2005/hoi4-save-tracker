@@ -34,6 +34,7 @@ import { ProductionTab } from "./ProductionTab";
 import { StockpileTab } from "./StockpileTab";
 import { EconomyTab } from "./EconomyTab";
 import { CountryComparisonDashboard } from "./CountryComparisonDashboard";
+import { defaultComparisonPreferences } from "@/lib/country-comparison";
 import { LandForcesTab } from "./LandForcesTab";
 import { CountryDisplay } from "./CountryDisplay";
 import { RecentAnalyses, type RecentComparisonState } from "./RecentAnalyses";
@@ -477,6 +478,9 @@ export function AnalyzerTab({
   const [reportOpen, setReportOpen] = useState(false);
   const [prevResult, setPrevResult] = useState<AnalyzeResult | null>(null);
   const [countryComparisonVersion, setCountryComparisonVersion] = useState(0);
+  const [countryComparisonPreferences, setCountryComparisonPreferences] = useState(
+    () => defaultComparisonPreferences(readOnlyResult?.by_country ?? []),
+  );
   const [sortCol, setSortCol] = useState<SortCol>("manpowerInField");
   const [sortAsc, setSortAsc] = useState(false);
   const [filter, setFilter] = useState("");
@@ -566,7 +570,10 @@ export function AnalyzerTab({
     const sameAnalysis = source.analysisHash
       ? source.analysisHash === resultSource.analysisHash
       : data === result;
-    if (!sameAnalysis) setCountryComparisonVersion((version) => version + 1);
+    if (!sameAnalysis) {
+      setCountryComparisonVersion((version) => version + 1);
+      setCountryComparisonPreferences(defaultComparisonPreferences(data.by_country));
+    }
     const initialEqCountry =
       resolvePreferredCountryTag(
         Object.keys(data.equipment_by_country).sort(),
@@ -1296,6 +1303,8 @@ export function AnalyzerTab({
 
           <CountryComparisonDashboard
             key={countryComparisonVersion}
+            preferences={countryComparisonPreferences}
+            onPreferencesChange={setCountryComparisonPreferences}
             countries={result.by_country}
             active={analysisView === "country-comparison"}
           />
@@ -1915,7 +1924,7 @@ export function AnalyzerTab({
 
       {result && analysisView === "overview" && (
           <section className="panel" style={{ marginTop: 18 }}>
-            <div className="panel-head">
+            <div className="panel-head analyzer-country-table-head">
               <h2>{t("analysis.overview.allCountries")}</h2>
               <div className="analyzer-table-controls">
                 <input

@@ -13,6 +13,18 @@ export const COUNTRY_COMPARISON_METRICS = [
 export type CountryComparisonMetric = (typeof COUNTRY_COMPARISON_METRICS)[number];
 export type CountryComparisonSort = "name-asc" | "name-desc" | "value-asc" | "value-desc";
 
+export interface CountryComparisonPreferences {
+  selected: string[];
+  metric: CountryComparisonMetric;
+  sort: CountryComparisonSort;
+  search: string;
+  helpOpen: boolean;
+}
+
+export function defaultComparisonPreferences(countries: readonly CountryStats[]): CountryComparisonPreferences {
+  return { selected: defaultComparisonSelection(countries), metric: "manpowerInField", sort: "value-desc", search: "", helpOpen: false };
+}
+
 export function comparisonMetricValue(
   country: Partial<CountryStats> | null | undefined,
   metric: CountryComparisonMetric,

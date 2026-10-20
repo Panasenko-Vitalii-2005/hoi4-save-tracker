@@ -1,4 +1,4 @@
-import { lazy, Suspense, useId, useMemo, useState } from "react";
+import { lazy, Suspense, useId, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import type { CountryStats } from "@/types";
 import { useAppTranslation } from "@/i18n";
 import { usePlotTheme } from "@/hooks/usePlotTheme";
@@ -9,7 +9,8 @@ import {
   COUNTRY_COMPARISON_METRICS,
   comparisonCountryLookup,
   countryComparisonRows,
-  defaultComparisonSelection,
+  defaultComparisonPreferences,
+  type CountryComparisonPreferences,
   type CountryComparisonMetric,
   type CountryComparisonSort,
 } from "@/lib/country-comparison";
@@ -21,18 +22,23 @@ const Plot = lazy(() => import("react-plotly.js"));
 export function CountryComparisonDashboard({
   countries,
   active = true,
+  preferences,
+  onPreferencesChange,
 }: {
   countries: readonly CountryStats[];
   active?: boolean;
+  preferences?: CountryComparisonPreferences;
+  onPreferencesChange?: Dispatch<SetStateAction<CountryComparisonPreferences>>;
 }) {
   const { t } = useAppTranslation();
   const id = useId();
   const theme = usePlotTheme();
   const lookup = useMemo(() => comparisonCountryLookup(countries), [countries]);
-  const [selected, setSelected] = useState(() => defaultComparisonSelection(countries));
-  const [metric, setMetric] = useState<CountryComparisonMetric>("manpowerInField");
-  const [sort, setSort] = useState<CountryComparisonSort>("value-desc");
-  const [search, setSearch] = useState("");
+  const [localPreferences, setLocalPreferences] = useState(() => defaultComparisonPreferences(countries));
+  const { selected, metric, sort, search, helpOpen } = preferences ?? localPreferences;
+  const setPreferences = onPreferencesChange ?? setLocalPreferences;
+  const updatePreferences = (patch: Partial<CountryComparisonPreferences>) =>
+    setPreferences((current) => ({ ...current, ...patch }));
   const selectedTags = useMemo(() => selected.filter((tag) => lookup.has(tag)), [lookup, selected]);
   const choices = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -45,9 +51,9 @@ export function CountryComparisonDashboard({
   const chartRows = rows.filter((row) => row.values[metric] !== null);
   const chartLabels = chartRows.map(({ tag }) => formatCountryDisplayName(tag));
   const atLimit = selectedTags.length >= COUNTRY_COMPARISON_LIMIT;
-  const remove = (tag: string) => setSelected((current) => current.filter((value) => value !== tag));
+  const remove = (tag: string) => setPreferences((current) => ({ ...current, selected: current.selected.filter((value) => value !== tag) }));
 
-  // The analyzer keeps this component mounted to retain local controls across tabs.
+  // Analyzer-owned preferences survive report unmounts; standalone usage keeps local state.
   // Do not mount Plotly while the comparison is inactive or its container is hidden.
   if (!active) return null;
   if (!lookup.size) return <section className="panel country-comparison" role="status">{t("countryComparison.noCountries")}</section>;
@@ -60,7 +66,7 @@ export function CountryComparisonDashboard({
           <label className="compact-field" htmlFor={`${id}-search`}>
             {t("countryComparison.search")}
             <input id={`${id}-search`} type="search" value={search}
-              onChange={(event) => setSearch(event.target.value)} />
+              onChange={(event) => updatePreferences({ search: event.target.value })} />
           </label>
           <p className="micro-copy" role="status" aria-live="polite">
             {t(atLimit ? "countryComparison.limitReached" : "countryComparison.selectionCount", {
@@ -75,8 +81,8 @@ export function CountryComparisonDashboard({
                   aria-label={t("countryComparison.selectCountry", { country: formatCountryDisplayName(tag) })}
                   onChange={(event) => {
                     if (!event.target.checked) return remove(tag);
-                    setSelected((current) => current.includes(tag) || current.length >= COUNTRY_COMPARISON_LIMIT
-                      ? current : [...current, tag]);
+                    setPreferences((current) => current.selected.includes(tag) || current.selected.length >= COUNTRY_COMPARISON_LIMIT
+                      ? current : { ...current, selected: [...current.selected, tag] });
                   }} />
                 <CountryDisplay tag={tag} />
               </label>
@@ -101,14 +107,14 @@ export function CountryComparisonDashboard({
           <label className="compact-field" htmlFor={`${id}-metric`}>
             {t("countryComparison.chartMetric")}
             <select id={`${id}-metric`} value={metric}
-              onChange={(event) => setMetric(event.target.value as CountryComparisonMetric)}>
+              onChange={(event) => updatePreferences({ metric: event.target.value as CountryComparisonMetric })}>
               {COUNTRY_COMPARISON_METRICS.map((key) => <option key={key} value={key}>{t(`countryComparison.metrics.${key}`)}</option>)}
             </select>
           </label>
           <label className="compact-field" htmlFor={`${id}-sort`}>
             {t("countryComparison.sort")}
             <select id={`${id}-sort`} value={sort}
-              onChange={(event) => setSort(event.target.value as CountryComparisonSort)}>
+              onChange={(event) => updatePreferences({ sort: event.target.value as CountryComparisonSort })}>
               {(["name-asc", "name-desc", "value-asc", "value-desc"] as const).map((key) => (
                 <option key={key} value={key}>{t(`countryComparison.sortModes.${key}`)}</option>
               ))}
@@ -134,7 +140,11 @@ export function CountryComparisonDashboard({
                 ))}</tbody>
               </table>
             </div>
-            <details className="country-comparison-help">
+            <details className="country-comparison-help" open={helpOpen}
+              onToggle={(event) => {
+                const open = event.currentTarget.open;
+                setPreferences((current) => current.helpOpen === open ? current : { ...current, helpOpen: open });
+              }}>
               <summary>{t("countryComparison.metricHelp")}</summary>
               <dl>{COUNTRY_COMPARISON_METRICS.map((key) => <div key={key}>
                 <dt>{t(`countryComparison.metrics.${key}`)}</dt><dd>{t(`countryComparison.explanations.${key}`)}</dd>
