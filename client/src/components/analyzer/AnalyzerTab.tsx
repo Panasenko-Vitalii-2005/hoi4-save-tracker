@@ -33,6 +33,7 @@ import { NavalLossesTab } from "./NavalLossesTab";
 import { ProductionTab } from "./ProductionTab";
 import { StockpileTab } from "./StockpileTab";
 import { EconomyTab } from "./EconomyTab";
+import { CountryComparisonDashboard } from "./CountryComparisonDashboard";
 import { LandForcesTab } from "./LandForcesTab";
 import { CountryDisplay } from "./CountryDisplay";
 import { RecentAnalyses, type RecentComparisonState } from "./RecentAnalyses";
@@ -110,7 +111,7 @@ function isSaveBrowserData(
   );
 }
 type SortCol = keyof CountryStats;
-type AnalysisView = AnalysisSection | "economy";
+type AnalysisView = AnalysisSection | "economy" | "country-comparison";
 
 const ANALYZER_VIEW_KEY: Record<AnalysisSection, string> = {
   overview: "overview",
@@ -136,7 +137,9 @@ function AnalyzerViewContext({
   const prefix =
     view === "economy"
       ? "economy"
-      : `analysis.views.${ANALYZER_VIEW_KEY[view]}`;
+      : view === "country-comparison"
+        ? "countryComparison"
+        : `analysis.views.${ANALYZER_VIEW_KEY[view]}`;
   return (
     <section className="analyzer-view-context" ref={sectionRef}>
       <div>
@@ -469,6 +472,7 @@ export function AnalyzerTab({
   });
   const [reportOpen, setReportOpen] = useState(false);
   const [prevResult, setPrevResult] = useState<AnalyzeResult | null>(null);
+  const [countryComparisonVersion, setCountryComparisonVersion] = useState(0);
   const [sortCol, setSortCol] = useState<SortCol>("manpowerInField");
   const [sortAsc, setSortAsc] = useState(false);
   const [filter, setFilter] = useState("");
@@ -504,8 +508,8 @@ export function AnalyzerTab({
 
   useEffect(() => {
     const hash = resultSource.analysisHash;
-    // Economy is not in the existing telemetry section allowlist.
-    if (readOnly || !result || !hash || analysisView === "economy") return;
+    // Local views outside the existing telemetry section allowlist emit no event.
+    if (readOnly || !result || !hash || analysisView === "economy" || analysisView === "country-comparison") return;
     void trackAnalysisEvent(
       "analysis_section_viewed",
       hash,
@@ -553,6 +557,12 @@ export function AnalyzerTab({
     data: AnalyzeResult,
     source: SingleSaveReportContext,
   ) => {
+    // Persisted hashes identify the same save across reopen requests. Temporary
+    // results use object identity; ordinary rerenders never replace this key.
+    const sameAnalysis = source.analysisHash
+      ? source.analysisHash === resultSource.analysisHash
+      : data === result;
+    if (!sameAnalysis) setCountryComparisonVersion((version) => version + 1);
     const initialEqCountry =
       resolvePreferredCountryTag(
         Object.keys(data.equipment_by_country).sort(),
@@ -1191,6 +1201,14 @@ export function AnalyzerTab({
               {t("analysis.sections.overview")}
             </button>
             <button
+              className={`tab-btn${analysisView === "country-comparison" ? " active" : ""}`}
+              onClick={() => setAnalysisView("country-comparison")}
+              role="tab"
+              aria-selected={analysisView === "country-comparison"}
+            >
+              {t("countryComparison.tab")}
+            </button>
+            <button
               className={`tab-btn${analysisView === "war-casualties" ? " active" : ""}`}
               onClick={() => setAnalysisView("war-casualties")}
               role="tab"
@@ -1270,7 +1288,12 @@ export function AnalyzerTab({
             }
           />
 
-          {analysisView === "war-casualties" ? (
+          <CountryComparisonDashboard
+            key={countryComparisonVersion}
+            countries={result.by_country}
+            active={analysisView === "country-comparison"}
+          />
+          {analysisView === "country-comparison" ? null : analysisView === "war-casualties" ? (
             <WarCasualtiesTab countries={result.by_country} />
           ) : analysisView === "naval-losses" ? (
             <NavalLossesTab

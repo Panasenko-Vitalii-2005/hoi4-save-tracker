@@ -1,0 +1,138 @@
+.country-comparison {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  max-width: 100%;
+}
+.country-comparison .panel {
+  min-width: 0;
+}
+.country-comparison fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.country-comparison legend {
+  margin-bottom: 12px;
+  font-weight: 650;
+}
+.country-comparison .compact-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.country-comparison input[type="search"],
+.country-comparison select {
+  max-width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--intel-surface);
+  color: inherit;
+  font: inherit;
+}
+.country-comparison-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 8px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 6px;
+}
+.country-comparison-options label {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-height: 36px;
+}
+.country-comparison-options input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+.country-comparison-selected {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+}
+.country-comparison-selected li {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.country-comparison-selected .button {
+  padding: 6px 10px;
+}
+.country-comparison-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+.country-comparison-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.country-comparison-matrix {
+  width: 100%;
+}
+.country-comparison-matrix caption {
+  padding: 10px;
+  text-align: left;
+  font-weight: 650;
+}
+.country-comparison-matrix th,
+.country-comparison-matrix td {
+  min-width: 150px;
+}
+.country-comparison-matrix td {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.country-comparison-matrix th[scope="row"] {
+  min-width: 220px;
+  text-align: left;
+}
+.country-comparison-help {
+  margin: 14px 0;
+}
+.country-comparison-help summary {
+  cursor: pointer;
+}
+.country-comparison-help dt {
+  font-weight: 600;
+}
+.country-comparison-help dd {
+  margin: 4px 0 12px;
+}
+.country-comparison-chart {
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+.country-comparison-chart-loading {
+  min-height: 280px;
+}
+.country-comparison :is(input, select, button, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent-3);
+  outline-offset: 3px;
+}
+@media (max-width: 600px) {
+  .country-comparison-controls > label {
+    width: 100%;
+  }
+  .country-comparison-matrix th,
+  .country-comparison-matrix td {
+    min-width: 130px;
+  }
+}
