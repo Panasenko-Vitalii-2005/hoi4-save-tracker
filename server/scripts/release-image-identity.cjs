@@ -3,6 +3,7 @@
  * Algorithm reference: docker/compose v5.6.0 pkg/compose/images.go and build.go. */
 'use strict';
 const http = require('node:http');
+const compat = require('./release-compose-compatibility.cjs');
 const { execFileSync } = require('node:child_process');
 const ID = /^sha256:[a-f0-9]{64}$/;
 function requireEvidence(value) {
@@ -45,12 +46,7 @@ function manifestPlatform(value) {
   return platform(value.os, value.architecture, value.variant || '');
 }
 function legacyVersion(version) {
-  const match = /^2\.(\d+)\.(\d+)$/.exec(version);
-  return (
-    match &&
-    (Number(match[1]) < 40 ||
-      (Number(match[1]) === 40 && Number(match[2]) <= 2))
-  );
+  return version === '2.40.2'; // Historical verifier fixture; no wildcard version family.
 }
 function classicStore(info, image) {
   return (
@@ -63,7 +59,7 @@ function classicStore(info, image) {
   );
 }
 function verifyCreatorImage(
-  { version, container, image, service, daemon },
+  { version, container, image, service, daemon, compatibilityProfile, composeBinary },
   read,
 ) {
   const label = container.Config.Labels['com.docker.compose.image'];
@@ -76,7 +72,32 @@ function verifyCreatorImage(
   // Explicit platform selection remains outside the existing runtime verifier's
   // supported service subset; do not silently introduce cross-platform releases.
   requireEvidence(!service.platform);
-  if (legacyVersion(version)) {
+  const recovery = compatibilityProfile === compat.RECOVERY;
+  if (compatibilityProfile !== undefined) requireEvidence(recovery);
+  if (recovery) {
+    const p = compat.profile(compat.RECOVERY);
+    requireEvidence(version === p.cliVersion && composeBinary?.path === p.composePath && composeBinary.sha256 === p.composeSha256 &&
+      composeBinary.version === p.cliVersion && container.Config.Labels['com.docker.compose.version'] === p.creatorVersion);
+    // The legacy producer records the index/image ID, not the runnable digest.
+    // Independently require unambiguous native containerd content nonetheless.
+    const evidence = read(), inspected = evidence.image;
+    requireEvidence(expectedPlatform === 'linux/amd64' && evidence.apiVersion === p.directApi &&
+      evidence.daemon.ID === daemon.ID && evidence.daemon.OSType === daemon.OSType &&
+      evidence.daemon.Architecture === daemon.Architecture && evidence.daemon.Driver === p.storageDriver &&
+      Array.isArray(evidence.daemon.DriverStatus) && JSON.stringify(evidence.daemon.DriverStatus).includes('containerd') &&
+      inspected?.Id === image.Id && flatPlatform(inspected) === expectedPlatform && Array.isArray(inspected.Manifests));
+    const available = inspected.Manifests.filter(m => m.Kind === 'image' && m.Available === true);
+    requireEvidence(available.every(m => ID.test(m.ID) && m.Descriptor?.digest === m.ID));
+    const matching = available.filter(m => {
+      try { return m.ImageData && manifestPlatform(m.ImageData.Platform) === expectedPlatform; } catch { return false; }
+    });
+    const selected = matching.length === 1 ? matching[0] : matching.length === 0 && available.length === 1 &&
+      !available[0].ImageData ? available[0] : null;
+    requireEvidence(selected && (!selected.Descriptor.platform || manifestPlatform(selected.Descriptor.platform) === expectedPlatform));
+    if (container.ImageManifestDescriptor) requireEvidence(container.ImageManifestDescriptor.digest === selected.ID &&
+      (!container.ImageManifestDescriptor.platform || manifestPlatform(container.ImageManifestDescriptor.platform) === expectedPlatform));
+  }
+  if (recovery || legacyVersion(version)) {
     requireEvidence(label === image.Id);
     return;
   }
@@ -147,10 +168,13 @@ function verifyCreatorImage(
 // Bounded GETs on an already approved local Unix socket (or Windows local pipe).
 // No CLI flag, HTTP proxy, registry, remote context, redirect or label controls
 // the target.
-async function queryEngine({ endpoint, daemonId, imageId }) {
+async function queryLocalEngine({ endpoint, daemonId, imageId, compatibilityProfile }, daemonOnly) {
+  const profile = compatibilityProfile === undefined ? null : compat.profile(compatibilityProfile);
+  if (profile) requireEvidence(profile.id === compat.RECOVERY && endpoint === 'unix:///var/run/docker.sock');
+  if (daemonOnly) requireEvidence(profile?.id === compat.RECOVERY);
   const socket = socketPath(endpoint);
   requireEvidence(
-    typeof daemonId === 'string' && daemonId.length > 0 && ID.test(imageId),
+    typeof daemonId === 'string' && daemonId.length > 0 && (daemonOnly || ID.test(imageId)),
   );
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
   function get(requestPath) {
@@ -167,6 +191,7 @@ async function queryEngine({ endpoint, daemonId, imageId }) {
             else chunks.push(chunk);
           });
           response.on('error', reject);
+          response.on('aborted', () => reject(new Error('incomplete response')));
           response.on('end', () => {
             try {
               requireEvidence(response.statusCode === 200);
@@ -187,12 +212,13 @@ async function queryEngine({ endpoint, daemonId, imageId }) {
   }
   try {
     const version = await get('/version');
-    const api = Math.min(apiNumber(version.ApiVersion), 56);
+    if (profile) requireEvidence(version.Version === profile.engineVersion && version.ApiVersion === profile.maxApi && version.MinAPIVersion === profile.minApi);
+    const api = profile ? apiNumber(profile.directApi) : Math.min(apiNumber(version.ApiVersion), 56);
     requireEvidence(api >= apiNumber(version.MinAPIVersion || '1.24'));
     const prefix = `/v1.${api}`;
     const daemon = await get(`${prefix}/info`);
     requireEvidence(daemon.ID === daemonId && daemon.OSType === 'linux');
-    const image = await get(
+    const image = daemonOnly ? undefined : await get(
       `${prefix}/images/${imageId}/json${api >= 48 ? '?manifests=true' : ''}`,
     );
     const after = await get(`${prefix}/info`);
@@ -201,10 +227,21 @@ async function queryEngine({ endpoint, daemonId, imageId }) {
         after.Architecture === daemon.Architecture &&
         after.OSType === daemon.OSType,
     );
-    return { apiVersion: `1.${api}`, daemon, image };
+    return daemonOnly ? {apiVersion: `1.${api}`, version, daemon} : { apiVersion: `1.${api}`, daemon, image };
   } finally {
     agent.destroy();
   }
+}
+function queryEngine(request) { return queryLocalEngine(request, false); }
+function queryDaemon(request) { return queryLocalEngine(request, true); }
+function readDaemonEvidence(manifest, env) {
+  try {
+    return JSON.parse(execFileSync(process.execPath, [__filename, '--read-local-daemon'], {
+      input: JSON.stringify({...manifest.docker, compatibilityProfile: manifest.compatibilityProfile}),
+      encoding: 'utf8', env, timeout: 15000, maxBuffer: 16 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    })).daemon;
+  } catch { throw new Error('COMPOSE_CREATOR_IMAGE_EVIDENCE'); }
 }
 function readImageEvidence(manifest, imageId, env) {
   try {
@@ -214,6 +251,7 @@ function readImageEvidence(manifest, imageId, env) {
           endpoint: manifest.docker.endpoint,
           daemonId: manifest.docker.daemonId,
           imageId,
+          ...(manifest.compatibilityProfile ? {compatibilityProfile: manifest.compatibilityProfile} : {}),
         }),
         encoding: 'utf8',
         env,
@@ -231,6 +269,8 @@ module.exports = {
   verifyCreatorImage,
   readImageEvidence,
   queryEngine,
+  queryDaemon,
+  readDaemonEvidence,
   socketPath,
 };
 if (require.main === module) {
@@ -243,10 +283,10 @@ if (require.main === module) {
   process.stdin.on('end', async () => {
     try {
       requireEvidence(
-        process.argv.length === 3 && process.argv[2] === '--read-local-engine',
+        process.argv.length === 3 && ['--read-local-engine', '--read-local-daemon'].includes(process.argv[2]),
       );
       process.stdout.write(
-        JSON.stringify(await queryEngine(JSON.parse(input))),
+        JSON.stringify(await (process.argv[2] === '--read-local-daemon' ? queryDaemon : queryEngine)(JSON.parse(input))),
       );
     } catch {
       process.stderr.write('COMPOSE_CREATOR_IMAGE_EVIDENCE\n');

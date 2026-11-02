@@ -93,6 +93,191 @@ test('legacy Compose creator uses independently approved image ID without manife
   d.input.container.Config.Labels['com.docker.compose.image'] = runnable;
   assert.throws(() => verify(d), /COMPOSE_CREATOR_IMAGE_EVIDENCE/);
 });
+
+function ubuntuData() {
+  const compat = require('./release-compose-compatibility.cjs'), p = compat.profile(compat.RECOVERY), d = data();
+  Object.assign(d.input, {version: p.cliVersion, compatibilityProfile: p.id,
+    composeBinary: {path: p.composePath, sha256: p.composeSha256, version: p.cliVersion}});
+  d.evidence.apiVersion = p.directApi;
+  d.input.container.Config.Labels['com.docker.compose.version'] = p.creatorVersion;
+  d.input.container.Config.Labels['com.docker.compose.image'] = approved;
+  return d;
+}
+// Exercise the real runDocker adapter and planner. Only native attestation,
+// process completion and Engine evidence are modeled; stdout is never parsed
+// by the test before the production adapter receives it.
+function subprocessPlanner(f, docker, binding, imageEvidence) {
+  const Module=require('node:module'),compat=require('./release-compose-compatibility.cjs'),calls=[];
+  const executable=binding?.docker.executable;
+  const complete=(exe,args,options)=>{
+    calls.push({exe,args});assert(!args.includes('up'));
+    if(exe===process.execPath){
+      assert.deepEqual(args,[path.join(__dirname,'release-image-identity.cjs'),'--read-local-daemon']);
+      const request=JSON.parse(options.input);assert.equal(request.endpoint,'unix:///var/run/docker.sock');
+      return JSON.stringify({daemon:JSON.parse(docker(f.manifest,['info','--format','{{json .}}']))});
+    }
+    const compose=exe===binding?.docker.composeExecutable;
+    assert(compose||exe===(executable||'docker'));
+    if(compose&&args[0]==='docker-cli-plugin-metadata')return docker(f.manifest,['compose',...args]);
+    const prefix=binding?['--config',compat.CONFIG,'--context','default']:['--context',f.manifest.docker.context];
+    assert.deepEqual(args.slice(0,prefix.length),prefix);
+    const command=[...(compose?['compose']:[]),...args.slice(prefix.length)];
+    assert(!binding||command[0]!=='info');
+    return docker(f.manifest,command,options.timeout,options.input);
+  };
+  const load=(name,identity)=>{
+    const filename=path.join(__dirname,name),mod=new Module(filename,module);mod.filename=filename;mod.paths=Module._nodeModulePaths(__dirname);
+    const original=mod.require.bind(mod);
+    mod.require=request=>request==='node:child_process'?{...original(request),execFileSync:complete}:
+      request==='./release-compose-compatibility.cjs'?{...compat,attestRecovery:target=>{
+        assert(binding);assert.equal(target.context,'default');assert.equal(target.endpoint,'unix:///var/run/docker.sock');return binding;
+      }}:request==='./release-image-identity.cjs'&&identity?identity:original(request);
+    mod._compile(fs.readFileSync(filename,'utf8'),filename);return mod.exports;
+  };
+  const identity=load('release-image-identity.cjs');
+  const runtime=load('verify-release-plan.cjs',identity);
+  return {tool:runtime.createTool({imageEvidence,composeAttestation:()=>binding}),processCalls:calls};
+}
+const framedRecoveryVersion='2.40.3+ds1-0ubuntu1\n';
+const recoveryStdoutVectors=[
+  ['exact LF',framedRecoveryVersion,true],
+  ['leading space',' 2.40.3+ds1-0ubuntu1\n'],['trailing space','2.40.3+ds1-0ubuntu1 \n'],
+  ['leading tab','\t2.40.3+ds1-0ubuntu1\n'],['trailing tab','2.40.3+ds1-0ubuntu1\t\n'],
+  ['BOM','\uFEFF2.40.3+ds1-0ubuntu1\n'],['extra LF','2.40.3+ds1-0ubuntu1\n\n'],
+  ['missing LF','2.40.3+ds1-0ubuntu1'],['CRLF','2.40.3+ds1-0ubuntu1\r\n'],
+  ['desktop suffix','2.40.3+ds1-0ubuntu1-desktop.9\n'],['Ubuntu suffix','2.40.3+ds1-0ubuntu2\n'],['numeric alias','2.40.3\n'],
+  ['embedded NUL','2.40.3+ds1-0ubuntu1\0\n'],['escape control','2.40.3+ds1-0ubuntu1\x1b\n'],['embedded LF','2.40.3+ds1-0u\nbuntu1\n'],
+];
+function recoveryPlanner(t, rawVersion, processBoundary=false) {
+  const compat=require('./release-compose-compatibility.cjs'),p=compat.profile(compat.RECOVERY),f=fixture();t.after(f.cleanup);
+  f.manifest.compatibilityProfile=p.id;
+  for(const c of Object.values(f.containers))c.Config.Labels['com.docker.compose.version']=p.creatorVersion;
+  const binding={profileId:p.id,policyFingerprint:'a'.repeat(64),docker:{composeExecutable:p.composePath,composeSha256:p.composeSha256},
+    plugin:{path:p.composePath,sha256:p.composeSha256,version:p.cliVersion}};
+  const docker=(m,args,timeout,input)=>{
+    if(args[0]==='compose'&&args[1]==='docker-cli-plugin-metadata')return JSON.stringify({SchemaVersion:'0.1.0',Vendor:'Docker Inc.',Version:p.cliVersion,ShortDescription:'Compose'});
+    if(args[0]==='version')return JSON.stringify({Client:{Version:p.clientVersion},Server:{Version:p.engineVersion,ApiVersion:p.maxApi,MinAPIVersion:p.minApi}});
+    if(args[0]==='info')return JSON.stringify({ID:m.docker.daemonId,OSType:'linux',Architecture:'amd64',ClientInfo:{Plugins:[{Name:'compose',Path:p.composePath,Version:p.cliVersion}]}});
+    if(args[0]==='compose'&&args[1]==='version')return rawVersion;
+    return f.docker(m,args,timeout,input);
+  };
+  const imageEvidence=(m,id)=>({apiVersion:p.directApi,daemon:{ID:m.docker.daemonId,OSType:'linux',Architecture:'amd64',Driver:'overlayfs',
+    DriverStatus:[['driver-type','io.containerd.snapshotter.v1']]},image:{Id:id,Os:'linux',Architecture:'amd64',Manifests:[manifest(image('native '+id))]}});
+  if(processBoundary){
+    Object.assign(f.manifest.docker,{context:'default',endpoint:'unix:///var/run/docker.sock'});
+    Object.assign(binding.docker,{executable:'/usr/bin/docker',configDirectory:compat.CONFIG});
+    return {f,...subprocessPlanner(f,docker,binding,imageEvidence)};
+  }
+  return {f,tool:createTool({docker,imageEvidence,locks:(_m,op)=>op(),composeAttestation:()=>binding})};
+}
+for(const [name,stdout,accepted=false]of recoveryStdoutVectors)test(`production adapter and planner recovery framing: ${name}`,t=>{
+  const {f,tool,processCalls}=recoveryPlanner(t,stdout,true);
+  if(accepted)assert.equal(tool.plan(f.manifest).outcome,'PLAN');
+  else assert.throws(()=>tool.plan(f.manifest),{code:'DOCKER_COMMAND_FAILED'});
+  assert.equal(processCalls.filter(c=>c.exe.endsWith('/docker-compose')&&c.args.slice(-2).join(' ')==='version --short').length,1);
+  assert(!f.calls.some(a=>a.includes('up')));
+});
+test('production adapter and planner retain historical baseline stdout normalization',t=>{
+  const f=fixture();t.after(f.cleanup);
+  const docker=(m,args,...rest)=>args[0]==='compose'&&args[1]==='version'?' \tv2.40.2-desktop.9 \r\n':f.docker(m,args,...rest);
+  const {tool,processCalls}=subprocessPlanner(f,docker);
+  assert.equal(tool.plan(f.manifest).outcome,'PLAN');assert(processCalls.some(c=>c.exe==='docker'&&c.args.includes('version')));
+});
+for(const failure of [null,'wrong daemon','wrong API','HTTP failure','malformed JSON','oversized response','daemon drift'])
+test(`recovery direct daemon observation ${failure||'uses only fixed GETs without CLI discovery'}`,async t=>{
+  const {EventEmitter}=require('node:events'),compat=require('./release-compose-compatibility.cjs'),p=compat.profile(compat.RECOVERY);
+  const {queryDaemon}=require('./release-image-identity.cjs'),calls=[];
+  t.mock.method(http,'get',(options,callback)=>{
+    calls.push([options.method||'GET',options.path]);assert.equal(options.socketPath,'/var/run/docker.sock');
+    const request=new EventEmitter();request.destroy=error=>{if(error)request.emit('error',error);request.emit('close');};
+    queueMicrotask(()=>{
+      const response=Object.assign(new EventEmitter(),{statusCode:failure==='HTTP failure'?403:200});callback(response);
+      const value=options.path==='/version'?{Version:p.engineVersion,ApiVersion:failure==='wrong API'?'1.56':p.maxApi,MinAPIVersion:p.minApi}:
+        {ID:failure==='wrong daemon'||failure==='daemon drift'&&calls.length===3?'other':'approved-daemon',OSType:'linux',Architecture:'amd64'};
+      response.emit('data',Buffer.from(failure==='malformed JSON'?'invalid':failure==='oversized response'?'x'.repeat(8*1024*1024+1):JSON.stringify(value)));
+      response.emit('end');request.emit('close');
+    });return request;
+  });
+  const request={endpoint:'unix:///var/run/docker.sock',daemonId:'approved-daemon',compatibilityProfile:p.id};
+  if(failure)await assert.rejects(queryDaemon(request));
+  else {assert.equal((await queryDaemon(request)).daemon.ID,request.daemonId);
+    assert.deepEqual(calls,[['GET','/version'],['GET','/v1.52/info'],['GET','/v1.52/info']]);}
+  assert(calls.every(([method,route])=>method==='GET'&&['/version','/v1.52/info'].includes(route)));
+});
+test('daemon-only reader rejects remote endpoints and missing or mixed profiles before HTTP',async t=>{
+  const {queryDaemon}=require('./release-image-identity.cjs'),compat=require('./release-compose-compatibility.cjs');let calls=0;
+  t.mock.method(http,'get',()=>{calls++;assert.fail('HTTP must not be reached');});
+  for(const request of [{endpoint:'tcp://127.0.0.1:2375',compatibilityProfile:compat.RECOVERY},
+    {endpoint:'unix:///var/run/docker.sock'}, {endpoint:'unix:///var/run/docker.sock',compatibilityProfile:compat.BASELINE}])
+    await assert.rejects(queryDaemon({...request,daemonId:'approved-daemon'}));
+  assert.equal(calls,0);
+});
+test('recovery planner accepts the exact approved raw version',t=>{
+  const {f,tool}=recoveryPlanner(t,'2.40.3+ds1-0ubuntu1');assert.equal(tool.plan(f.manifest).outcome,'PLAN');
+});
+for(const version of ['2.40.3+ds1-0ubuntu1-desktop.9','2.40.3+ds1-0ubuntu2','2.40.3'])test(`recovery planner rejects raw ${version}`,t=>{
+  const {f,tool}=recoveryPlanner(t,version);assert.throws(()=>tool.plan(f.manifest),{code:'COMPOSE_CREATOR_EVIDENCE'});
+  assert(!f.calls.some(a=>a.includes('up')));
+});
+test('historical baseline normalization is preserved',t=>{
+  const f=fixture();t.after(f.cleanup);
+  const docker=(m,args,...rest)=>args[0]==='compose'&&args[1]==='version'?'2.40.2-desktop.9':f.docker(m,args,...rest);
+  assert.equal(createTool({docker,locks:(_m,op)=>op()}).plan(f.manifest).outcome,'PLAN');
+});
+test('reviewed Ubuntu producer keeps raw CLI, numeric creator version and approved image ID distinct', () => {
+  const d = ubuntuData();
+  verifyCreatorImage(d.input, () => d.evidence);
+});
+for (const [name, change] of [
+  ['older unreviewed version', d => {delete d.input.compatibilityProfile; d.input.version = '2.39.0';}],
+  ['numeric raw version', d => {d.input.version = '2.40.3';}],
+  ['other Ubuntu suffix', d => {d.input.version = '2.40.3+ds1-0ubuntu2';}],
+  ['full suffix in creator label', d => {d.input.container.Config.Labels['com.docker.compose.version'] = d.input.version;}],
+  ['runnable manifest substituted for image ID', d => {d.input.container.Config.Labels['com.docker.compose.image'] = runnable;}],
+  ['wrong executable', d => {d.input.composeBinary.path = '/unapproved';}],
+  ['wrong binary hash', d => {d.input.composeBinary.sha256 = '0'.repeat(64);}],
+  ['wrong platform', d => {d.input.image.Architecture = 'arm64';}],
+  ['ambiguous native manifests', d => {d.evidence.image.Manifests.push(manifest(image('second native')));}],
+  ['missing containerd manifests', d => {delete d.evidence.image.Manifests;}],
+  ['mixed evidence API', d => {d.evidence.apiVersion = '1.56';}],
+  ['unapproved profile', d => {d.input.compatibilityProfile = 'unreviewed';}],
+]) test(`Ubuntu producer rejects ${name}`, () => {
+  const d = ubuntuData(); change(d); assert.throws(() => verify(d), /COMPOSE_CREATOR_IMAGE_EVIDENCE/);
+});
+
+test('mocked Ubuntu release planning binds binary profile and numeric creator labels', t => {
+  const compat = require('./release-compose-compatibility.cjs'), p = compat.profile(compat.RECOVERY), f = fixture();
+  t.after(f.cleanup); f.manifest.compatibilityProfile = p.id;
+  for (const c of Object.values(f.containers)) c.Config.Labels['com.docker.compose.version'] = p.creatorVersion;
+  const binding = {profileId: p.id, policyFingerprint: 'a'.repeat(64),
+    docker: {composeExecutable: p.composePath, composeSha256: p.composeSha256},
+    plugin: {path: p.composePath, sha256: p.composeSha256, version: p.cliVersion}};
+  const docker = (m, args, timeout, input) => {
+    if(args[0]==='compose'&&args[1]==='docker-cli-plugin-metadata')return JSON.stringify({SchemaVersion:'0.1.0',Vendor:'Docker Inc.',Version:p.cliVersion,ShortDescription:'Compose'});
+    if (args[0] === 'version') return JSON.stringify({Client: {Version: p.clientVersion},
+      Server: {Version: p.engineVersion, ApiVersion: p.maxApi, MinAPIVersion: p.minApi}});
+    if (args[0] === 'info') return JSON.stringify({ID: m.docker.daemonId, OSType: 'linux', Architecture: 'amd64',
+      ClientInfo: {Plugins: [{Name: 'compose', Path: p.composePath, Version: p.cliVersion}]}});
+    if (args[0] === 'compose' && args[1] === 'version') return p.cliVersion;
+    return f.docker(m, args, timeout, input);
+  };
+  const imageEvidence = (m, id) => {const inspected = {Id:id,Os:'linux',Architecture:'amd64',Manifests:[manifest(image('native '+id))]};
+    return {apiVersion:p.directApi,daemon:{ID:m.docker.daemonId,OSType:'linux',Architecture:'amd64',Driver:'overlayfs',
+      DriverStatus:[['driver-type','io.containerd.snapshotter.v1']]},image:inspected};};
+  const tool = createTool({docker, imageEvidence, locks: (_m, op) => op(), composeAttestation: () => binding});
+  const plan = tool.plan(f.manifest); assert.equal(f.calls.filter(a => a.includes('up')).length, 0);
+  binding.policyFingerprint = 'b'.repeat(64);
+  assert.notEqual(tool.plan(f.manifest).token, plan.token);
+  assert.throws(() => tool.activate(f.manifest, plan.token), {code: 'PLAN_APPROVAL_MISMATCH'});
+  binding.policyFingerprint = 'a'.repeat(64);
+  tool.activate(f.manifest, plan.token);
+  const receipt = JSON.parse(fs.readFileSync(path.join(f.manifest.stateDirectory, f.manifest.releaseId+'.json')));
+  assert.equal(receipt.compatibilityBinding.policyFingerprint, binding.policyFingerprint);
+  binding.policyFingerprint = 'b'.repeat(64);
+  assert.throws(() => tool.plan(f.manifest), {code: 'RECEIPT_MANIFEST_MISMATCH'});
+  binding.policyFingerprint = 'a'.repeat(64);
+  binding.plugin.path = '/unapproved'; assert.throws(() => tool.plan(f.manifest), {code: 'COMPOSE_CREATOR_EVIDENCE'});
+});
 test('native arm64/v8 manifest and daemon architecture aliases are independently checked', () => {
   const d = data();
   d.input.daemon.Architecture = d.evidence.daemon.Architecture = 'aarch64';

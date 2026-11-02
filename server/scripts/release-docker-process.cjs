@@ -4,6 +4,7 @@
 'use strict';
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const compat = require('./release-compose-compatibility.cjs');
 
 function supervise(spec, dependencies = {}) {
   const start = dependencies.spawn || spawn;
@@ -78,12 +79,15 @@ function supervise(spec, dependencies = {}) {
     signals.on('SIGINT', onInt);
     signals.on('SIGTERM', onTerm);
     try {
-      child = start('docker', ['--context', spec.context, ...spec.args], {
+      const bound = spec.compatibilityProfile === compat.RECOVERY ? compat.attestRecovery(spec) : null;
+      if (bound && (bound.policyFingerprint !== spec.expectedPolicyFingerprint || compat.ledger()[compat.RECOVERY] !== spec.expectedProfileFingerprint)) throw Error('Compatibility binding changed');
+      if (spec.compatibilityProfile !== undefined && !bound) throw Error('Unapproved compatibility profile');
+      child = start(bound ? bound.docker.composeExecutable : 'docker', [...(bound ? ['--config', bound.docker.configDirectory] : []), '--context', spec.context, ...(bound ? spec.args.slice(1) : spec.args)], {
         detached: true,
         // Defense in depth if the supervisor is killed: the direct Docker
         // process also retains the same flock descriptions until it exits.
         stdio: ['ignore', 'ignore', 'ignore', 3, 4],
-        env: spec.env || process.env,
+        env: bound ? {PATH: '/usr/bin:/bin', HOME: '/nonexistent', LANG: 'C', LC_ALL: 'C'} : spec.env || process.env,
       });
       child.once('error', () => {
         reason ||= 'spawn-error';

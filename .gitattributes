@@ -1,0 +1,17 @@
+# Keep the reviewed release baseline and exported source bytes identical on Windows/Linux.
+# Limit LF checkout rules to the release tooling, harness, tests and canonical design.
+/.gitattributes text eol=lf
+/docs/release-phase-2b-linux-acceptance.md text eol=lf
+/deploy/private-alpha/deploy-release.sh text eol=lf
+/server/scripts/release-compose-compatibility.cjs text eol=lf
+/server/scripts/release-docker-process.cjs text eol=lf
+/server/scripts/release-image-identity.cjs text eol=lf
+/server/scripts/release-image-identity.test.cjs text eol=lf
+/server/scripts/release-runtime.cjs text eol=lf
+/server/scripts/release-test-fixture.cjs text eol=lf
+/server/scripts/test-release-docker.cjs text eol=lf
+/server/scripts/verify-release-plan.cjs text eol=lf
+/server/scripts/verify-trusted-proxy-compose.cjs text eol=lf
+/server/scripts/release-linux-acceptance/*.cjs text eol=lf
+/server/scripts/release-linux-acceptance/*.py text eol=lf
+/server/scripts/release-linux-acceptance/*.md text eol=lf

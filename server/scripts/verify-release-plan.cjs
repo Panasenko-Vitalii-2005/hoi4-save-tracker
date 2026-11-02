@@ -1,5 +1,6 @@
 /* Image-only application releases. Docker/config output never reaches the console. */
 'use strict';
+const compat = require('./release-compose-compatibility.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -8,6 +9,7 @@ const { validateProxy } = require('./verify-trusted-proxy-compose.cjs');
 const {
   verifyCreatorImage,
   readImageEvidence,
+  readDaemonEvidence,
 } = require('./release-image-identity.cjs');
 const {
   verifyRuntimeService,
@@ -187,6 +189,7 @@ function privateDirectory(dir) {
 function validateManifest(m) {
   keys(m, [
     'schemaVersion',
+    ...(Object.hasOwn(m, 'compatibilityProfile') ? ['compatibilityProfile'] : []),
     'releaseId',
     'sourceRevisions',
     'docker',
@@ -201,6 +204,7 @@ function validateManifest(m) {
     'locks',
     'stateDirectory',
   ]);
+  if (Object.hasOwn(m, 'compatibilityProfile')) check(m.compatibilityProfile === compat.RECOVERY, 'MANIFEST_SCHEMA');
   check(
     m.schemaVersion === 1 && /^[a-z0-9][a-z0-9-]{0,63}$/.test(m.releaseId),
     'MANIFEST_SCHEMA',
@@ -388,20 +392,33 @@ function sanitizedEnvironment() {
   );
 }
 let activeLockDescriptors = [];
-function runDocker(m, args, timeout = 45_000, input) {
+function runDocker(m, args, timeout = 45_000, input, expectedBinding) {
+  const bound = m.compatibilityProfile === compat.RECOVERY ? compat.attestRecovery(m.docker) : null;
+  const environment = bound ? {PATH: '/usr/bin:/bin', HOME: '/nonexistent', LANG: 'C', LC_ALL: 'C'} : sanitizedEnvironment();
   if (args[0] === 'compose' && args.at(-11) === 'up') {
-    return mutationProcess(m, args, timeout);
+    if (bound) check(expectedBinding?.policyFingerprint === bound.policyFingerprint &&
+      expectedBinding.profileFingerprint === compat.ledger()[compat.RECOVERY], 'COMPOSE_CREATOR_EVIDENCE');
+    return mutationProcess(m, args, timeout, undefined, undefined, undefined, expectedBinding);
   }
+  if (bound && JSON.stringify(args) === JSON.stringify(['info', '--format', '{{json .}}']))
+    return JSON.stringify(readDaemonEvidence(m, environment));
+  if (bound && args[0] !== 'compose') compat.dockerBuiltinArgs(args);
   try {
-    return execFileSync('docker', ['--context', m.docker.context, ...args], {
-      env: sanitizedEnvironment(),
+    const compose = bound && args[0] === 'compose';
+    const metadata = compose && JSON.stringify(args) === JSON.stringify(['compose', 'docker-cli-plugin-metadata']);
+    const stdout = execFileSync(bound ? (compose ? bound.docker.composeExecutable : bound.docker.executable) : 'docker',
+      metadata ? ['docker-cli-plugin-metadata'] : [...(bound ? ['--config', bound.docker.configDirectory] : []), '--context', m.docker.context, ...(compose ? args.slice(1) : args)], {
+      env: environment,
       encoding: 'utf8',
       input,
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       timeout,
       maxBuffer: 32 * 1024 * 1024,
       windowsHide: true,
-    }).trim();
+    });
+    if (bound && JSON.stringify(args) === JSON.stringify(['compose', 'version', '--short']))
+      return compat.recoveryComposeVersionStdout(stdout);
+    return stdout.trim();
   } catch {
     throw new ReleaseError('DOCKER_COMMAND_FAILED');
   }
@@ -413,6 +430,7 @@ function mutationProcess(
   runner = spawnSync,
   descriptors = activeLockDescriptors,
   platform = process.platform,
+  expectedBinding,
 ) {
   check(
     platform === 'linux' && descriptors.length === 2,
@@ -426,7 +444,8 @@ function mutationProcess(
       process.execPath,
       [path.join(__dirname, 'release-docker-process.cjs')],
       {
-        input: JSON.stringify({ context: m.docker.context, args, timeout }),
+        input: JSON.stringify({ context: m.docker.context, args, timeout, ...(m.compatibilityProfile === compat.RECOVERY ? {compatibilityProfile: compat.RECOVERY, endpoint: m.docker.endpoint, daemonId: m.docker.daemonId,
+          expectedPolicyFingerprint: expectedBinding?.policyFingerprint, expectedProfileFingerprint: expectedBinding?.profileFingerprint} : {}) }),
         env: sanitizedEnvironment(),
         encoding: 'utf8',
         detached: true,
@@ -857,6 +876,16 @@ function createTool(options = {}) {
   const json = (m, args) => JSON.parse(docker(m, args));
   function collect(m) {
     validateFiles(m);
+    const recovery = m.compatibilityProfile === compat.RECOVERY ? (options.composeAttestation || compat.attestRecovery)(m.docker) : null;
+    if (recovery) check(recovery.profileId === compat.RECOVERY && recovery.plugin?.path === compat.profile(compat.RECOVERY).composePath &&
+      recovery.plugin.sha256 === compat.profile(compat.RECOVERY).composeSha256 && /^[a-f0-9]{64}$/.test(recovery.policyFingerprint), 'COMPOSE_CREATOR_EVIDENCE');
+    const compatibilityBinding = recovery ? {profileId: compat.RECOVERY, profileFingerprint: compat.ledger()[compat.RECOVERY],
+      policyFingerprint: recovery.policyFingerprint, composeSha256: recovery.plugin.sha256} : undefined;
+    if (recovery) {
+      const v = json(m, ['version', '--format', '{{json .}}']), p = compat.profile(compat.RECOVERY);
+      check(v.Client?.Version === p.clientVersion && v.Server?.Version === p.engineVersion &&
+        v.Server.ApiVersion === p.maxApi && v.Server.MinAPIVersion === p.minApi, 'COMPOSE_CREATOR_EVIDENCE');
+    }
     const context = json(m, ['context', 'inspect', m.docker.context]);
     check(
       context.length === 1 &&
@@ -950,15 +979,18 @@ function createTool(options = {}) {
         { check, equal },
       );
     }
+    if (recovery) { try { compat.composeMetadata(json(m, ['compose', 'docker-cli-plugin-metadata']), recovery.docker, compat.profile(compat.RECOVERY)); }
+      catch { throw new ReleaseError('COMPOSE_CREATOR_EVIDENCE'); } }
     const creator = structuredClone(before);
     for (const name of m.services)
       creator.services[name].image = containers[name].Config.Image;
     // Re-hash Compose's escaped, resolved round-trip data without rereading env
     // files. Compose consumes its own doubled-dollar escaping exactly once.
     // This is config inspection only; every `up` still uses exactly five files.
-    const version = docker(m, ['compose', 'version', '--short'])
-      .replace(/^v/, '')
-      .replace(/-desktop\.\d+$/, '');
+    const rawVersion = docker(m, ['compose', 'version', '--short']);
+    if (recovery) check(rawVersion === compat.profile(compat.RECOVERY).cliVersion, 'COMPOSE_CREATOR_EVIDENCE');
+    const version = recovery ? rawVersion : rawVersion.replace(/^v/, '').replace(/-desktop\.\d+$/, '');
+    const creatorVersion = recovery ? compat.profile(compat.RECOVERY).creatorVersion : version;
     const hashes = docker(
       m,
       [
@@ -1001,7 +1033,7 @@ function createTool(options = {}) {
         'BASELINE_COMPOSE_IDENTITY',
       );
       check(
-        labels['com.docker.compose.version'] === version &&
+        labels['com.docker.compose.version'] === creatorVersion &&
           labels['com.docker.compose.project.working_dir'] ===
             m.compose.projectDirectory,
         'COMPOSE_CREATOR_EVIDENCE',
@@ -1010,6 +1042,7 @@ function createTool(options = {}) {
         verifyCreatorImage(
           {
             version,
+            ...(recovery ? {compatibilityProfile: compat.RECOVERY, composeBinary: recovery.plugin} : {}),
             container: c,
             image: inspectedImages[c.Image],
             service: effectiveBefore.services[name],
@@ -1120,9 +1153,10 @@ function createTool(options = {}) {
         hash(active) === m.security.activeConfigSha256,
       'CADDY_CONFIG_DRIFT',
     );
-    return { before, after, containers };
+    return { before, after, containers, ...(compatibilityBinding ? {compatibilityBinding} : {}) };
   }
   function verifyState(m, snapshot, receipt, rollback = false) {
+    if (receipt && m.compatibilityProfile === compat.RECOVERY) check(hash(receipt.compatibilityBinding || null) === hash(snapshot.compatibilityBinding), 'RECEIPT_MANIFEST_MISMATCH');
     for (const name of SERVICES) {
       const c = snapshot.containers[name];
       const baseline = m.baselineContainers[name];
@@ -1176,7 +1210,7 @@ function createTool(options = {}) {
     const records = Object.fromEntries(
       SERVICES.map((s) => [s, containerRecord(snapshot.containers[s])]),
     );
-    const token = hash({ manifest: hash(m), records });
+    const token = hash({ manifest: hash(m), records, ...(snapshot.compatibilityBinding ? {compatibilityBinding: snapshot.compatibilityBinding} : {}) });
     return {
       outcome: 'PLAN',
       releaseId: m.releaseId,
@@ -1186,7 +1220,7 @@ function createTool(options = {}) {
       receipt,
     };
   }
-  function up(m, files, name) {
+  function up(m, files, name, expectedBinding) {
     validateFiles(m);
     fence(m); // fsync before spawning any potentially mutating subprocess.
     docker(
@@ -1205,6 +1239,7 @@ function createTool(options = {}) {
         name,
       ]),
       120_000,
+      undefined, expectedBinding,
     );
   }
   function recordAttempt(m, receipt, name) {
@@ -1248,7 +1283,7 @@ function createTool(options = {}) {
     receipt.status = 'rolling-back';
     saveReceipt(m, receipt);
     for (const name of [...receipt.touched].reverse()) {
-      up(m, m.compose.baselineFiles, name);
+      up(m, m.compose.baselineFiles, name, receipt.compatibilityBinding);
       recordAttempt(m, receipt, name);
       const snapshot = collect(m);
       verifyState(m, snapshot, receipt, true);
@@ -1280,6 +1315,7 @@ function createTool(options = {}) {
       if (!p.changes.length)
         return { outcome: 'NO_OP', releaseId: m.releaseId, services: [] };
       const receipt = {
+        ...(p.snapshot.compatibilityBinding ? {compatibilityBinding: p.snapshot.compatibilityBinding} : {}),
         manifestSha256: hash(m),
         previousReleaseId: m.rollback.releaseId,
         approval,
@@ -1319,7 +1355,7 @@ function createTool(options = {}) {
           saveReceipt(m, receipt);
           let uncertain = false;
           try {
-            up(m, m.compose.candidateFiles, name);
+            up(m, m.compose.candidateFiles, name, receipt.compatibilityBinding);
           } catch (error) {
             uncertain = error.code === 'DOCKER_OPERATION_INDETERMINATE';
             throw error;
