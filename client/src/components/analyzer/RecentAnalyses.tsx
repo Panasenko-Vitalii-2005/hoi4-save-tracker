@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Ref } from "react";
 import type { RecentAnalysis } from "@/types";
 import { apiFetch } from "@/lib/api-client";
 import { appLocale, useAppTranslation } from "@/i18n";
@@ -22,6 +22,7 @@ export interface RecentComparisonState {
   busy: boolean;
   optionsLoading: boolean;
   optionsUnavailable: boolean;
+  settledRefreshVersion: number | null;
   retryOptions: () => void;
 }
 
@@ -192,6 +193,7 @@ export function RecentAnalyses({
   onOpen,
   openingHash = null,
   openError = "",
+  openErrorRef,
   analyzing = false,
   onAnalyzeSave,
   onImportCampaign,
@@ -201,6 +203,7 @@ export function RecentAnalyses({
   onOpen: (item: RecentAnalysis) => void;
   openingHash?: string | null;
   openError?: string;
+  openErrorRef?: Ref<HTMLDivElement>;
   analyzing?: boolean;
   onAnalyzeSave?: () => void;
   onImportCampaign?: () => void;
@@ -210,6 +213,7 @@ export function RecentAnalyses({
   const locale = appLocale(i18n.resolvedLanguage);
   const [items, setItems] = useState<RecentAnalysis[]>([]);
   const [loading, setLoading] = useState(true);
+  const [settledRefreshVersion, setSettledRefreshVersion] = useState<number | null>(null);
   const [failed, setFailed] = useState(false);
   const [failureMessage, setFailureMessage] = useState("");
   const [retry, setRetry] = useState(0);
@@ -228,21 +232,23 @@ export function RecentAnalyses({
   const mutationInFlight = useRef(false);
   const mounted = useRef(false);
 
+  const optionsLoading = loading || settledRefreshVersion !== refreshVersion;
   const comparisonState = useMemo<RecentComparisonState>(
     () => ({
       items,
       busy:
-        loading ||
+        optionsLoading ||
         failed ||
         mutation !== null ||
         storageBusy ||
         openingHash !== null ||
         analyzing,
-      optionsLoading: loading,
-      optionsUnavailable: failed,
+      optionsLoading,
+      optionsUnavailable: !optionsLoading && failed,
+      settledRefreshVersion,
       retryOptions: () => setRetry((value) => value + 1),
     }),
-    [items, loading, failed, mutation, storageBusy, openingHash, analyzing],
+    [items, optionsLoading, failed, settledRefreshVersion, mutation, storageBusy, openingHash, analyzing],
   );
 
   useEffect(() => {
@@ -271,6 +277,7 @@ export function RecentAnalyses({
         const response = await apiFetch("/api/analyze/recent", {
           signal: controller.signal,
         });
+        if (!active) return;
         reachedService = true;
         if (!response.ok) throw new Error("History unavailable");
         const data = (await response.json()) as { items: RecentAnalysis[] };
@@ -287,7 +294,10 @@ export function RecentAnalyses({
           );
         }
       } finally {
-        if (active) setLoading(false);
+        if (active) {
+          setSettledRefreshVersion(refreshVersion);
+          setLoading(false);
+        }
       }
     })();
     return () => {
@@ -494,7 +504,7 @@ export function RecentAnalyses({
           </div>
         </div>
         {openError && (
-          <div className="recovery-notice" role="alert">
+          <div className="recovery-notice" role="alert" ref={openErrorRef} tabIndex={openErrorRef ? -1 : undefined}>
             <div>
               <strong>{t("history.savedUnavailable")}</strong>
               <span>{openError}</span>

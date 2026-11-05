@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AnalyzerTab } from "@/components/analyzer/AnalyzerTab";
+import { AnalyzerTab, type AnalyzerDestination } from "@/components/analyzer/AnalyzerTab";
 import { SharedAnalysisPage } from "@/components/analyzer/SharedAnalysisPage";
 import { AuthGate } from "@/components/auth/AuthGate";
 import { PrivacyNotice } from "@/components/privacy/PrivacyNotice";
@@ -29,15 +29,14 @@ function useTheme(): [Theme, () => void] {
 function Dashboard() {
   const [tab, setTab] = useState<TabId>("chart");
   const [analyzerOpened, setAnalyzerOpened] = useState(false);
-  const [analyzerFocus, setAnalyzerFocus] = useState<{
-    target: "analyze" | "import";
-    request: number;
-  } | null>(null);
+  const [analyzerNavigation, setAnalyzerNavigation] = useState<
+    (AnalyzerDestination & { request: number }) | null
+  >(null);
   const { records, loading, error, reload } = useRecords();
-  const openAnalyzer = (target: "analyze" | "import") => {
+  const openAnalyzer = (destination: AnalyzerDestination) => {
     setAnalyzerOpened(true);
-    setAnalyzerFocus((current) => ({
-      target,
+    setAnalyzerNavigation((current) => ({
+      ...destination,
       request: (current?.request ?? 0) + 1,
     }));
     setTab("analyzer");
@@ -59,15 +58,16 @@ function Dashboard() {
           telemetryLoading={loading}
           telemetryError={error}
           reloadTelemetry={reload}
-          onAnalyzeSave={() => openAnalyzer("analyze")}
-          onImportCampaign={() => openAnalyzer("import")}
+          onAnalyzeSave={() => openAnalyzer({ target: "analyze" })}
+          onImportCampaign={() => openAnalyzer({ target: "import" })}
+          onNavigateToAnalyzer={openAnalyzer}
         />
       )}
       {tab === "soldiers" && <SoldiersTab />}
       {analyzerOpened && (
         <div hidden={tab !== "analyzer"}>
           <AnalyzerTab
-            focusRequest={analyzerFocus}
+            navigationRequest={analyzerNavigation}
             onNavigateToCampaignTrends={() => setTab("chart")}
           />
         </div>

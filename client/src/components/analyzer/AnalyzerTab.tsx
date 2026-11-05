@@ -3,10 +3,12 @@ import React, {
   useState,
   useMemo,
   useEffect,
+  useEffectEvent,
   useCallback,
   useRef,
 } from "react";
 import type { AnalyzeResult, CountryStats, RecentAnalysis } from "@/types";
+import type { CampaignSnapshotNavigation } from "@/types/campaign-trends";
 import {
   apiAnalyzeUpload,
   apiFetch,
@@ -149,7 +151,7 @@ function AnalyzerViewContext({
     <section className="analyzer-view-context" ref={sectionRef}>
       <div>
         <span>{t(`${prefix}.eyebrow`)}</span>
-        <h2>{t(`${prefix}.title`)}</h2>
+        <h2 tabIndex={sectionRef ? -1 : undefined}>{t(`${prefix}.title`)}</h2>
         <p>{t(`${prefix}.description`)}</p>
       </div>
       <div className="analyzer-view-side">
@@ -418,17 +420,20 @@ function SaveBrowser({
   );
 }
 
+export type AnalyzerDestination =
+  | { target: "analyze" | "import" }
+  | CampaignSnapshotNavigation;
+
+type AnalyzerNavigationRequest = AnalyzerDestination & { request: number };
+
 export function AnalyzerTab({
   readOnlyResult,
   onNavigateToCampaignTrends,
-  focusRequest,
+  navigationRequest,
 }: {
   readOnlyResult?: AnalyzeResult;
   onNavigateToCampaignTrends?: () => void;
-  focusRequest?: {
-    target: "analyze" | "import";
-    request: number;
-  } | null;
+  navigationRequest?: AnalyzerNavigationRequest | null;
 } = {}) {
   const { t } = useAppTranslation();
   const readOnly = readOnlyResult !== undefined;
@@ -452,19 +457,29 @@ export function AnalyzerTab({
   const [persistenceOutcome, setPersistenceOutcome] =
     useState<AnalysisPersistence | null>(null);
   const resultRequestVersion = useRef(0);
-  const openingRequest = useRef<AbortController | null>(null);
+  const openingRequest = useRef<{ controller: AbortController; fromIntelligence: boolean } | null>(null);
   const [openingHash, setOpeningHash] = useState<string | null>(null);
   const [openError, setOpenError] = useState("");
   const [historyVersion, setHistoryVersion] = useState(0);
   const [comparisonState, setComparisonState] =
     useState<RecentComparisonState | null>(null);
+  const [comparisonNavigation, setComparisonNavigation] = useState<
+    Extract<AnalyzerNavigationRequest, { target: "comparison" }> | null
+  >(null);
+  const comparisonStartRef = useRef<HTMLDivElement>(null);
+  const lastScrolledComparison = useRef(0);
+  const handledSnapshotRequest = useRef(0);
   const onComparisonStateChange = useCallback(
     (next: RecentComparisonState) => setComparisonState(next),
     [],
   );
   const overviewStartRef = useRef<HTMLElement>(null);
-  const [openScrollRequest, setOpenScrollRequest] = useState(0);
-  const lastScrolledOpenRequest = useRef(0);
+  const openErrorRef = useRef<HTMLDivElement>(null);
+  const [openDestination, setOpenDestination] = useState<{
+    target: "result" | "error";
+    version: number;
+    focus: boolean;
+  } | null>(null);
   const [batchRunning, setBatchRunning] = useState(false);
   const batchPanelRef = useRef<BatchAnalysisPanelHandle>(null);
   const [result, setResult] = useState<AnalyzeResult | null>(
@@ -525,35 +540,77 @@ export function AnalyzerTab({
     );
   }, [analysisView, readOnly, result, resultSource.analysisHash]);
 
+  const cancelOpening = useCallback((intelligenceOnly = false) => {
+    const request = openingRequest.current;
+    if (!request || (intelligenceOnly && !request.fromIntelligence)) return;
+    resultRequestVersion.current++;
+    openingRequest.current = null;
+    request.controller.abort();
+    setOpeningHash(null);
+  }, []);
+
+  const invalidatePendingSnapshot = () => {
+    if (navigationRequest?.target === "snapshot") {
+      handledSnapshotRequest.current = navigationRequest.request;
+    }
+  };
+
+  const refreshComparisonOptions = useEffectEvent(() => {
+    // The initial history request already runs when the Analyzer first mounts.
+    if (comparisonState !== null) setHistoryVersion((value) => value + 1);
+  });
+
   useEffect(() => {
-    if (!focusRequest || readOnly) return;
+    if (!navigationRequest || readOnly) return;
+    if (navigationRequest.target === "snapshot") {
+      setReportOpen(false);
+      return;
+    }
+    if (navigationRequest.target === "comparison") {
+      cancelOpening();
+      setReportOpen(false);
+      refreshComparisonOptions();
+      setComparisonNavigation(navigationRequest);
+      return;
+    }
     const section = document.getElementById(
-      focusRequest.target === "import"
+      navigationRequest.target === "import"
         ? "import-campaign"
         : "analyze-one-save",
     );
     section?.scrollIntoView?.({ behavior: "smooth", block: "start" });
     section?.querySelector<HTMLButtonElement>("button")?.focus();
-  }, [focusRequest, readOnly]);
+  }, [navigationRequest, readOnly, cancelOpening]);
+
+  // A child may still be publishing the previous list when a new refresh starts.
+  const historyRefreshPending = comparisonState?.settledRefreshVersion !== historyVersion;
+  const comparisonVisible = !readOnly && comparisonState !== null && !reportOpen;
+  useEffect(() => {
+    if (!comparisonVisible || !comparisonNavigation ||
+        lastScrolledComparison.current === comparisonNavigation.request) return;
+    lastScrolledComparison.current = comparisonNavigation.request;
+    comparisonStartRef.current?.focus({ preventScroll: true });
+    comparisonStartRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [comparisonNavigation, comparisonVisible]);
 
   useEffect(() => {
-    if (
-      !openScrollRequest ||
-      openScrollRequest === lastScrolledOpenRequest.current ||
-      !result ||
-      analysisView !== "overview"
-    ) return;
-    lastScrolledOpenRequest.current = openScrollRequest;
-    overviewStartRef.current?.scrollIntoView?.({
-      behavior: "smooth",
-      block: "start",
-    });
-  }, [openScrollRequest, result, analysisView]);
+    if (!openDestination || openDestination.version !== resultRequestVersion.current) return;
+    const isResult = openDestination.target === "result";
+    const section = isResult ? overviewStartRef.current : openErrorRef.current;
+    if (!section || section.closest("[hidden]")) return;
+    if (openDestination.focus) {
+      // Respect focus the user has moved while the saved result was loading.
+      if (document.activeElement !== document.body) return;
+      const target = isResult ? section.querySelector("h2") : section;
+      target?.focus({ preventScroll: true });
+    }
+    section.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [openDestination]);
 
   useEffect(
     () => () => {
       resultRequestVersion.current++;
-      openingRequest.current?.abort();
+      openingRequest.current?.controller.abort();
       openingRequest.current = null;
       analysisRequest.current?.abort();
       analysisRequest.current = null;
@@ -610,12 +667,23 @@ export function AnalyzerTab({
     setShowEq(true);
   };
 
-  const openResult = async (item: RecentAnalysis) => {
+  const openResult = async (
+    item: Pick<RecentAnalysis, "hash" | "fileName" | "playerCountryTag">,
+    fromIntelligence = false,
+  ) => {
     // Separate from the upload lock; a newer analysis can supersede this read.
     if (openingRequest.current || analysisInFlight.current) return;
+    invalidatePendingSnapshot();
     const controller = new AbortController();
-    openingRequest.current = controller;
+    const request = { controller, fromIntelligence };
+    openingRequest.current = request;
     const version = ++resultRequestVersion.current;
+    const active = () => openingRequest.current === request &&
+      version === resultRequestVersion.current && !controller.signal.aborted;
+    const showError = (message: string) => {
+      setOpenError(message);
+      if (fromIntelligence) setOpenDestination({ target: "error", version, focus: true });
+    };
     setOpeningHash(item.hash);
     setOpenError("");
     try {
@@ -623,24 +691,24 @@ export function AnalyzerTab({
         `/api/analyze/recent/${encodeURIComponent(item.hash)}/result`,
         { signal: controller.signal },
       );
-      if (version !== resultRequestVersion.current) return;
+      if (!active()) return;
       if (response.status === 404 || response.status === 410) {
-        setOpenError(
+        showError(
           "The saved analysis result is no longer available. The original .hoi4 file was not stored; analyze it again to recreate the result.",
         );
         setHistoryVersion((value) => value + 1);
         return;
       }
       if (!response.ok) {
-        setOpenError(
+        showError(
           "Could not open the saved analysis. Your currently displayed result is unchanged. Try again.",
         );
         return;
       }
       const data: unknown = await response.json().catch(() => null);
-      if (version !== resultRequestVersion.current) return;
+      if (!active()) return;
       if (!isAnalyzeResult(data)) {
-        setOpenError(
+        showError(
           "Could not open the saved analysis because its stored result cannot be read. The original .hoi4 file was not stored; analyze it again to recreate the result.",
         );
         return;
@@ -652,23 +720,46 @@ export function AnalyzerTab({
       });
       setPersistenceOutcome("saved");
       persistenceRetry.current = null;
-      setOpenScrollRequest((value) => value + 1);
+      setOpenDestination({ target: "result", version, focus: fromIntelligence });
       setStatus({
         type: "ok",
         msg: `✓ Opened analysis: ${item.fileName} — ${data.game_date} · Original parse: ${data.parse_seconds}s`,
       });
     } catch {
-      if (version === resultRequestVersion.current)
-        setOpenError(
+      if (active())
+        showError(
           "Could not open the saved analysis. Cannot reach the analyzer service. Your currently displayed result is unchanged; check that the application is running and try again.",
         );
     } finally {
-      if (openingRequest.current === controller) {
+      if (openingRequest.current === request) {
         openingRequest.current = null;
         setOpeningHash(null);
       }
     }
   };
+
+  const openSnapshot = useEffectEvent((snapshot: { hash: string; fileName: string }) => {
+    document.getElementById("recent-analyses")?.scrollIntoView?.({
+      behavior: "smooth",
+      block: "start",
+    });
+    if (analysisInFlight.current || batchRunning) {
+      setOpenError(t("intelligence.analyzerBusy"));
+      setOpenDestination({ target: "error", version: resultRequestVersion.current, focus: true });
+      return;
+    }
+    cancelOpening();
+    const item = comparisonState?.items.find(({ hash }) => hash === snapshot.hash);
+    void openResult(item ?? snapshot, true);
+  });
+
+  const historyLoaded = comparisonState !== null && !historyRefreshPending && !comparisonState.optionsLoading;
+  useEffect(() => {
+    if (readOnly || reportOpen || !historyLoaded || navigationRequest?.target !== "snapshot" ||
+        handledSnapshotRequest.current === navigationRequest.request) return;
+    handledSnapshotRequest.current = navigationRequest.request;
+    openSnapshot(navigationRequest);
+  }, [navigationRequest, readOnly, reportOpen, historyLoaded]);
 
   const analyze = async (
     filePath: string,
@@ -677,16 +768,15 @@ export function AnalyzerTab({
   ) => {
     // Guard synchronously: multiple events can arrive before React rerenders.
     if (analysisInFlight.current || batchRunning) return;
+    invalidatePendingSnapshot();
     analysisInFlight.current = true;
+    cancelOpening();
     lastAnalysis.current = { filePath, fileName, uploadedFile };
     const version = ++resultRequestVersion.current;
     const controller = new AbortController();
     analysisRequest.current = controller;
     const active = () =>
       version === resultRequestVersion.current && !controller.signal.aborted;
-    openingRequest.current?.abort();
-    openingRequest.current = null;
-    setOpeningHash(null);
     setOpenError("");
     setUploadProgress(null);
     setIsUploading(false);
@@ -1111,7 +1201,13 @@ export function AnalyzerTab({
           <BatchAnalysisPanel
             ref={batchPanelRef}
             disabled={status.type === "loading"}
-            onRunningChange={setBatchRunning}
+            onRunningChange={(running) => {
+              if (running) {
+                invalidatePendingSnapshot();
+                cancelOpening(true);
+              }
+              setBatchRunning(running);
+            }}
             onHistoryChanged={() => setHistoryVersion((value) => value + 1)}
             onNavigateToCampaignTrends={onNavigateToCampaignTrends}
           />
@@ -1183,6 +1279,7 @@ export function AnalyzerTab({
             onOpen={(item) => void openResult(item)}
             openingHash={openingHash}
             openError={openError}
+            openErrorRef={openErrorRef}
             analyzing={status.type === "loading" || batchRunning}
             onAnalyzeSave={() =>
               document
@@ -1905,21 +2002,25 @@ export function AnalyzerTab({
       )}
 
       {!readOnly && comparisonState && (
-        <AnalysisComparison
-          items={comparisonState.items}
-          busy={comparisonState.busy}
-          optionsLoading={comparisonState.optionsLoading}
-          optionsUnavailable={comparisonState.optionsUnavailable}
-          onUnavailable={comparisonState.retryOptions}
-          onRetryOptions={comparisonState.retryOptions}
-          onAnalyzeSave={() =>
-            document
-              .querySelector<HTMLInputElement>(
-                '#analyze-one-save input[type="file"]',
-              )
-              ?.click()
-          }
-        />
+        <div ref={comparisonStartRef} tabIndex={comparisonNavigation ? -1 : undefined}>
+          <AnalysisComparison
+            key={comparisonNavigation?.request}
+            initialPair={comparisonNavigation ?? undefined}
+            items={comparisonState.items}
+            busy={historyRefreshPending || comparisonState.busy}
+            optionsLoading={historyRefreshPending || comparisonState.optionsLoading}
+            optionsUnavailable={!historyRefreshPending && comparisonState.optionsUnavailable}
+            onUnavailable={comparisonState.retryOptions}
+            onRetryOptions={comparisonState.retryOptions}
+            onAnalyzeSave={() =>
+              document
+                .querySelector<HTMLInputElement>(
+                  '#analyze-one-save input[type="file"]',
+                )
+                ?.click()
+            }
+          />
+        </div>
       )}
 
       {result && analysisView === "overview" && (

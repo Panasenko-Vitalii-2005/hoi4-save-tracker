@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
-import type { CampaignTrend } from "@/types/campaign-trends";
+import type { CampaignSnapshotNavigation, CampaignTrend } from "@/types/campaign-trends";
 import type {
   CampaignIntelligenceDto,
   Evidence,
@@ -30,12 +30,16 @@ import {
   metricIdentity,
 } from "@/lib/intelligence-presentation";
 
+type NavigateToAnalyzer = (destination: CampaignSnapshotNavigation) => void;
+
 function Snapshot({
   hash,
   campaign,
+  onNavigateToAnalyzer,
 }: {
   hash: string;
   campaign: CampaignTrend;
+  onNavigateToAnalyzer?: NavigateToAnalyzer;
 }) {
   const { t } = useAppTranslation();
   const snapshot = campaign.snapshots.find((s) => s.hash === hash);
@@ -46,6 +50,24 @@ function Snapshot({
         : t("common.unknown")}
       {" · "}
       <code title={hash}>{hash.slice(0, 8)}</code>
+      {onNavigateToAnalyzer && (
+        snapshot && /^[a-f0-9]{64}$/.test(hash) ? (
+          <button
+            type="button"
+            className="button button-secondary intelligence-snapshot-action"
+            aria-label={`${t("history.open")} ${snapshot.fileName} · ${hash.slice(0, 8)}`}
+            onClick={() => onNavigateToAnalyzer({
+              target: "snapshot",
+              hash,
+              fileName: snapshot.fileName,
+            })}
+          >
+            {t("history.open")}
+          </button>
+        ) : (
+          <> · {t("intelligence.sourceUnavailable")}</>
+        )
+      )}
     </span>
   );
 }
@@ -94,9 +116,11 @@ function Qualifiers({
 function EvidenceRecord({
   entry,
   campaign,
+  onNavigateToAnalyzer,
 }: {
   entry: Evidence;
   campaign: CampaignTrend;
+  onNavigateToAnalyzer?: NavigateToAnalyzer;
 }) {
   const { t, i18n } = useAppTranslation();
   const operationKey = `intelligence.operations.${entry.operation}`;
@@ -133,7 +157,11 @@ function EvidenceRecord({
       <ul className="intelligence-sources">
         {entry.sources.map((source, index) => (
           <li key={`${source.snapshotHash}-${source.resultPath}-${index}`}>
-            <Snapshot hash={source.snapshotHash} campaign={campaign} />
+            <Snapshot
+              hash={source.snapshotHash}
+              campaign={campaign}
+              onNavigateToAnalyzer={onNavigateToAnalyzer}
+            />
             <span> · {t(`intelligence.basis.${source.basis}`)}</span>
             <details>
               <summary>{t("intelligence.sourceDetails")}</summary>
@@ -151,10 +179,12 @@ export function IntelligenceCard({
   insight,
   data,
   campaign,
+  onNavigateToAnalyzer,
 }: {
   insight: Insight;
   data: CampaignIntelligenceDto;
   campaign: CampaignTrend;
+  onNavigateToAnalyzer?: NavigateToAnalyzer;
 }) {
   const { t } = useAppTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -242,11 +272,13 @@ export function IntelligenceCard({
             <Snapshot
               hash={signal.crossingBracket!.beforeHash}
               campaign={campaign}
+              onNavigateToAnalyzer={onNavigateToAnalyzer}
             />
             {" → "}
             <Snapshot
               hash={signal.crossingBracket!.afterHash}
               campaign={campaign}
+              onNavigateToAnalyzer={onNavigateToAnalyzer}
             />
           </p>
         ))}
@@ -275,13 +307,18 @@ export function IntelligenceCard({
                 </dt>
                 <dd>
                   <span>
-                    <Snapshot hash={data.window.baseHash} campaign={campaign} />{" "}
+                    <Snapshot
+                      hash={data.window.baseHash}
+                      campaign={campaign}
+                      onNavigateToAnalyzer={onNavigateToAnalyzer}
+                    />{" "}
                     · {rawEconomyValue(signal.summary.startValue)}
                   </span>
                   <span>
                     <Snapshot
                       hash={data.window.targetHash}
                       campaign={campaign}
+                      onNavigateToAnalyzer={onNavigateToAnalyzer}
                     />{" "}
                     · {rawEconomyValue(signal.summary.endValue)}
                   </span>
@@ -330,6 +367,7 @@ export function IntelligenceCard({
                     key={entry.id}
                     entry={entry}
                     campaign={campaign}
+                    onNavigateToAnalyzer={onNavigateToAnalyzer}
                   />
                 ))}
               </ol>
@@ -474,9 +512,11 @@ export function IntelligenceCoverage({
 export function CampaignIntelligence({
   campaign,
   countryTag,
+  onNavigateToAnalyzer,
 }: {
   campaign: CampaignTrend;
   countryTag: string;
+  onNavigateToAnalyzer?: NavigateToAnalyzer;
 }) {
   const { t } = useAppTranslation();
   const id = useId();
@@ -507,14 +547,15 @@ export function CampaignIntelligence({
   const available = (hash: string) =>
     /^[a-f0-9]{64}$/.test(hash) &&
     campaign.snapshots.some((s) => s.hash === hash);
+  const hasEndpoints = available(baseHash) && available(targetHash);
+  const canCompare = knownCampaign && hasEndpoints && baseHash !== targetHash;
   const ready =
     knownCampaign &&
     /^[A-Z][A-Z0-9]{2}$/.test(countryTag) &&
     campaign.snapshots.some((snapshot) =>
       snapshot.countries.some((country) => country.tag === countryTag),
     ) &&
-    available(baseHash) &&
-    available(targetHash);
+    hasEndpoints;
   const requestKey = JSON.stringify([
     campaign.key,
     countryTag,
@@ -637,6 +678,27 @@ export function CampaignIntelligence({
           </label>
         ))}
       </div>
+      {onNavigateToAnalyzer && knownCampaign && (
+        <div className="intelligence-comparison-action">
+          <button
+            type="button"
+            className="button button-secondary"
+            disabled={!canCompare}
+            onClick={() => {
+              if (canCompare) {
+                onNavigateToAnalyzer({ target: "comparison", baseHash, targetHash });
+              }
+            }}
+          >
+            {t("intelligence.openComparison")}
+          </button>
+          {hasEndpoints && baseHash === targetHash && (
+            <p className="micro-copy" role="status">
+              {t("intelligence.chooseDistinctSnapshots")}
+            </p>
+          )}
+        </div>
+      )}
       {!knownCampaign ? (
         <p role="status">{t("intelligence.unknownCampaign")}</p>
       ) : !ready ? (
@@ -682,6 +744,7 @@ export function CampaignIntelligence({
                     insight={insight}
                     data={data}
                     campaign={campaign}
+                    onNavigateToAnalyzer={onNavigateToAnalyzer}
                   />
                 ))}
               </div>

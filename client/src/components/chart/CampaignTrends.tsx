@@ -12,6 +12,7 @@ import { reviewEndpoints, trackCampaignReview } from "@/lib/product-telemetry";
 import type {
   CampaignTrend,
   CampaignEquipmentTrendsDto,
+  CampaignSnapshotNavigation,
   CampaignTrendSnapshot,
   CampaignTrendsDto,
   CountryTrendMetric,
@@ -418,6 +419,7 @@ export function CampaignTrends({
   reloadTelemetry,
   onAnalyzeSave,
   onImportCampaign,
+  onNavigateToAnalyzer,
 }: {
   telemetry: SaveRecord[];
   telemetryLoading: boolean;
@@ -425,6 +427,7 @@ export function CampaignTrends({
   reloadTelemetry: () => void;
   onAnalyzeSave?: () => void;
   onImportCampaign?: () => void;
+  onNavigateToAnalyzer?: (destination: CampaignSnapshotNavigation) => void;
 }) {
   const { t } = useAppTranslation();
   const metricLabel = useCallback(
@@ -1533,7 +1536,11 @@ export function CampaignTrends({
             )}
           </section>
 
-          <CampaignIntelligence campaign={campaign} countryTag={countryTag} />
+          <CampaignIntelligence
+            campaign={campaign}
+            countryTag={countryTag}
+            onNavigateToAnalyzer={onNavigateToAnalyzer}
+          />
 
           <section
             className="panel campaign-timeline"

@@ -3,6 +3,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { CampaignTrends } from "../src/components/chart/CampaignTrends";
 import { CampaignIntelligence } from "../src/components/chart/CampaignIntelligence";
+import App from "../src/App";
+import { seedCsrfCookie } from "./auth-fixture";
 import {
   defaultIntelligenceWindow,
   intelligenceDay,
@@ -99,6 +101,246 @@ describe("Campaign Intelligence frontend", () => {
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
   const click = async (button: HTMLElement) => act(async () => button.click());
+
+  const button = (label: string, within: ParentNode = container) =>
+    [...within.querySelectorAll("button")].find((node) => node.textContent?.trim() === label)!;
+
+  const savedSnapshots = (snapshots = campaign.snapshots) => Response.json({
+    items: snapshots.map((snapshot) => ({
+      ...snapshot, hasPersistedResult: true, pinned: false, fileSizeBytes: 1024,
+    })),
+  });
+
+  const analysisResult = (gameDate: string) => ({
+    game_date: gameDate, file_size_mb: 1, parse_seconds: 0.1, active_countries: 0,
+    totals: {
+      divisions: 0, manpowerInField: 0, ships: 0, aircraft: 0,
+      effectiveMilitaryFactories: 0, effectiveCivilianFactories: 0, effectiveDockyards: 0,
+    },
+    by_country: [], equipment_by_country: {}, world_equipment: {},
+    stockpileSummaries: [], militaryProductionSummaries: [], divisionSummaries: [],
+    divisionTemplateCatalog: [], divisionEquipmentCatalog: [], armyHierarchySummaries: [],
+    navalLosses: [], navalLossSummaries: [], navalKills: [], navalKillSummaries: [],
+    navalKillerShipSummaries: [],
+  });
+
+  const renderDashboard = async (respond?: (path: string) => Response | Promise<Response> | undefined) => {
+    const intelligence = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      const overridden = respond?.(path);
+      if (overridden) return overridden;
+      if (path.includes("/intelligence?")) return intelligence(input, init);
+      if (path === "/api/auth/me") return Response.json({
+        user: { id: "test-user", email: "test@example.com", createdAt: "2026-01-01T00:00:00Z" },
+      });
+      if (path === "/api/analyze/trends") return Response.json({
+        snapshotCount: campaign.snapshots.length, campaigns: [campaign],
+      });
+      if (path === "/api/analyze/recent") return savedSnapshots();
+      if (path.startsWith("/api/records?")) return Response.json({ records: [] });
+      if (path === "/api/saves") return Response.json({ dir: "/saves", exists: true, files: [] });
+      if (path === "/api/analyze/storage") return new Response(null, { status: 503 });
+      if (path === "/api/product-events/client") return new Response(null, { status: 202 });
+      throw new Error(`Unexpected request: ${path}`);
+    });
+    await act(async () => root.render(<App />));
+  };
+
+  const openSource = async (fileName: string) => {
+    const card = container.querySelector(".intelligence-card")!;
+    await click(button(enIntelligence.showEvidence, card));
+    await click(button(enIntelligence.showTechnical, card));
+    const source = [...card.querySelectorAll<HTMLButtonElement>(".intelligence-sources button")]
+      .find((node) => node.getAttribute("aria-label")?.includes(fileName))!;
+    source.focus();
+    await click(source);
+  };
+
+  test("opens the exact source and focuses its result or unavailable alert", async () => {
+    data.evidence[0].sources[0].snapshotHash = hash("b");
+    const openedPath = `/api/analyze/recent/${hash("b")}/result`;
+    const deletedPath = `/api/analyze/recent/${hash("c")}/result`;
+    await renderDashboard((path) => {
+      if (path === deletedPath) return new Response(null, { status: 410 });
+      if (path !== openedPath) return;
+      return Response.json(analysisResult("1941.6.15"));
+    });
+    await openSource("1.hoi4");
+    expect(fetchMock.mock.calls.filter(([path]) => path === openedPath)).toHaveLength(1);
+    expect(button("Save Analyzer").getAttribute("aria-current")).toBe("page");
+    expect(text()).toContain("Opened analysis: 1.hoi4 — 1941.6.15");
+    expect(document.activeElement).toBe(container.querySelector(".analyzer-view-context h2"));
+
+    await click(button("Campaign Trends"));
+    await openSource("2.hoi4");
+    expect(fetchMock.mock.calls.filter(([path]) => path === deletedPath)).toHaveLength(1);
+    expect(document.activeElement?.getAttribute("role")).toBe("alert");
+    expect(document.activeElement?.textContent)
+      .toContain("The saved analysis result is no longer available");
+    expect(text()).toContain("Opened analysis: 1.hoi4 — 1941.6.15");
+  });
+
+  test.each(["history", "result body"])("a delayed %s cannot replace a newer completed analysis", async (stage) => {
+    seedCsrfCookie();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const savedPath = `/api/analyze/recent/${hash("a")}/result`;
+    const readResult = vi.fn(async () => {
+      await gate;
+      return analysisResult("1941.1.1");
+    });
+    await renderDashboard((path) => {
+      if (path === "/api/analyze/recent" && stage === "history") {
+        return gate.then(() => savedSnapshots());
+      }
+      if (path === savedPath) {
+        const response = Response.json(analysisResult("1941.1.1"));
+        if (stage === "result body") response.json = readResult;
+        return response;
+      }
+      if (path === "/api/saves") return Response.json({
+        dir: "/saves", exists: true,
+        files: [{ name: "new.hoi4", path: "/saves/new.hoi4", size_mb: 1, modified: "2026-01-01T00:00:00Z" }],
+      });
+      if (path === "/api/analyze") return Response.json(analysisResult("1943.1.1"), {
+        status: 201,
+        headers: { "X-Analysis-Persistence": "saved", "X-Analysis-Hash": hash("d") },
+      });
+    });
+    await openSource("0.hoi4");
+    if (stage === "result body") expect(readResult).toHaveBeenCalledOnce();
+
+    await click(container.querySelector<HTMLElement>('[aria-label="Analyze new.hoi4"]')!);
+    expect(text()).toContain("new.hoi4 — 0.1s · 1 MB · 1943.1.1");
+    await act(async () => release());
+
+    expect(text()).toContain("new.hoi4 — 0.1s · 1 MB · 1943.1.1");
+    expect(text()).not.toContain("Opened analysis: 0.hoi4");
+    const resultRequests = fetchMock.mock.calls.filter(([path]) => path === savedPath);
+    expect(resultRequests).toHaveLength(stage === "history" ? 0 : 1);
+    if (stage === "result body") expect(resultRequests[0][1].signal.aborted).toBe(true);
+  });
+
+  test("shows a missing evidence source without an open action", async () => {
+    data.evidence[0].sources[0].snapshotHash = hash("f");
+    await renderDashboard();
+    const card = container.querySelector(".intelligence-card")!;
+    await click(button(enIntelligence.showEvidence, card));
+    await click(button(enIntelligence.showTechnical, card));
+    const source = card.querySelector(".intelligence-sources > li")!;
+    expect(source.textContent).toContain(enIntelligence.sourceUnavailable);
+    expect(source.querySelector("button")).toBeNull();
+    expect(source.querySelector("code")?.textContent).toBe("ffffffff");
+  });
+
+  test("validates the pair, preserves its direction through navigation and retries an unavailable comparison", async () => {
+    let respondHistory!: (response: Response) => void;
+    const history = new Promise<Response>((resolve) => { respondHistory = resolve; });
+    let attempts = 0;
+    await renderDashboard((path) => {
+      if (path === "/api/analyze/recent") return history;
+      if (!path.startsWith("/api/analyze/compare?")) return;
+      if (++attempts === 1) return new Response(null, { status: 503 });
+      const unchanged = { before: 1, after: 1, delta: 0 };
+      return Response.json({
+        baseHash: hash("c"), targetHash: hash("b"),
+        baseGameDate: "1942.1.1", targetGameDate: "1941.6.15", hasChanges: false,
+        context: {
+          chronology: "target_before_base", sameAnalysis: false,
+          campaignCompatibility: "same", gameVersionCompatibility: "same",
+        },
+        summary: {
+          activeCountries: unchanged, divisions: unchanged, manpowerInField: unchanged,
+          aircraft: unchanged, ships: unchanged, navalLossCount: unchanged,
+        },
+        countries: [], equipmentProduction: [],
+      });
+    });
+    const [from, to] = container.querySelectorAll<HTMLSelectElement>(".intelligence-window select");
+    const openComparison = button(enIntelligence.openComparison);
+    await change(from, hash("c"));
+    expect(openComparison.disabled).toBe(true);
+    expect(text()).toContain(enIntelligence.chooseDistinctSnapshots);
+    await change(to, "");
+    expect(openComparison.disabled).toBe(true);
+    await change(to, hash("b"));
+    expect(openComparison.disabled).toBe(false);
+    await click(openComparison);
+    expect(button("Save Analyzer").getAttribute("aria-current")).toBe("page");
+    expect(container.querySelector(".analysis-comparison-controls")?.getAttribute("aria-busy")).toBe("true");
+    await act(async () => respondHistory(savedSnapshots()));
+    expect(container.querySelector<HTMLSelectElement>("#compare-base")?.value).toBe(hash("c"));
+    expect(container.querySelector<HTMLSelectElement>("#compare-target")?.value).toBe(hash("b"));
+    const compareCalls = () => fetchMock.mock.calls.filter(([path]) => String(path).startsWith("/api/analyze/compare?"));
+    expect(compareCalls()).toHaveLength(0);
+    const comparison = container.querySelector(".analysis-comparison-controls")!;
+    await click(button("Compare", comparison));
+    expect(comparison.querySelector("[role=alert]")?.textContent).toContain("Could not compare saved analyses");
+    await click(button(i18n.t("common.retry"), comparison));
+    expect(compareCalls().map(([path]) => path)).toEqual(Array(2).fill(
+      `/api/analyze/compare?base=${hash("c")}&target=${hash("b")}`,
+    ));
+    expect(container.querySelector(".analysis-comparison-results")?.textContent).toContain("2.hoi4");
+  });
+
+  test("reports a comparison endpoint deleted since the Trends list was loaded", async () => {
+    await renderDashboard((path) => {
+      if (path === "/api/analyze/recent") return savedSnapshots(campaign.snapshots.slice(0, 2));
+    });
+    await click(button(enIntelligence.openComparison));
+    const comparison = container.querySelector(".analysis-comparison-controls")!;
+    expect(comparison.querySelector("[role=alert]")?.textContent).toContain("A selected result is no longer available");
+    expect(button("Compare", comparison).disabled).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).startsWith("/api/analyze/compare?"))).toBe(false);
+  });
+
+  test.each([200, 503])("refreshes cached comparison options after navigation (first refresh HTTP %i)", async (status) => {
+    const oldSnapshots = campaign.snapshots.slice(0, 2);
+    let reads = 0;
+    let resolveRefresh!: (response: Response) => void;
+    const refresh = new Promise<Response>((resolve) => { resolveRefresh = resolve; });
+    await renderDashboard((path) => {
+      if (path !== "/api/analyze/recent") return;
+      reads++;
+      if (reads === 1) return savedSnapshots(oldSnapshots);
+      return reads === 2 ? refresh : savedSnapshots();
+    });
+    await click(button("Save Analyzer"));
+    expect(reads).toBe(1);
+    await click(button("Campaign Trends"));
+    const [from, to] = container.querySelectorAll<HTMLSelectElement>(".intelligence-window select");
+    await change(from, hash("c"));
+    await change(to, hash("a"));
+    await click(button(enIntelligence.openComparison));
+    expect(reads).toBe(2);
+    expect(container.querySelector(".analysis-comparison-controls")?.getAttribute("aria-busy")).toBe("true");
+
+    await act(async () => resolveRefresh(status === 200 ? savedSnapshots() : new Response(null, { status })));
+    if (status === 503) {
+      const panel = container.querySelector(".analysis-comparison-controls")!;
+      expect(panel.textContent).toContain("Comparison options unavailable");
+      expect(panel.textContent).not.toContain("A selected result is no longer available");
+      await click(button(i18n.t("common.retry"), panel));
+      expect(reads).toBe(3);
+    }
+
+    expect(container.querySelector<HTMLSelectElement>("#compare-base")?.value).toBe(hash("c"));
+    expect(container.querySelector<HTMLSelectElement>("#compare-target")?.value).toBe(hash("a"));
+    expect(button("Compare", container.querySelector(".analysis-comparison-controls")!).disabled).toBe(false);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).startsWith("/api/analyze/compare?"))).toBe(false);
+  });
+
+  test("translates a deleted comparison selection when fewer than two snapshots remain", async () => {
+    await renderDashboard((path) => {
+      if (path === "/api/analyze/recent") return savedSnapshots(campaign.snapshots.slice(0, 1));
+    });
+    await click(button(enIntelligence.openComparison));
+    const alert = () => container.querySelector(".analysis-comparison-controls [role=alert]")?.textContent;
+    expect(alert()).toBe("A selected result is no longer available. Choose another analysis.");
+    await act(async () => i18n.changeLanguage("ru"));
+    expect(alert()).toBe("Один из выбранных результатов больше недоступен. Выберите другой анализ.");
+  });
 
   test("public contract matches accepted backend exactly", () => {
     expect(exactContract).toBe(true);

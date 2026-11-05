@@ -42,6 +42,7 @@ export function AnalysisComparison({
   optionsUnavailable = false,
   onRetryOptions,
   onAnalyzeSave,
+  initialPair,
 }: {
   items: RecentAnalysis[];
   busy: boolean;
@@ -50,12 +51,16 @@ export function AnalysisComparison({
   optionsUnavailable?: boolean;
   onRetryOptions?: () => void;
   onAnalyzeSave?: () => void;
+  initialPair?: { baseHash: string; targetHash: string };
 }) {
   const { t } = useAppTranslation();
-  const [baseHash, setBaseHash] = useState("");
-  const [targetHash, setTargetHash] = useState("");
+  const [baseHash, setBaseHash] = useState(initialPair?.baseHash ?? "");
+  const [targetHash, setTargetHash] = useState(initialPair?.targetHash ?? "");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<
+    { message: string } | { key: "compare.selectedUnavailable" } | null
+  >(null);
+  const errorMessage = error && ("key" in error ? t(error.key) : error.message);
   const [errorRetryable, setErrorRetryable] = useState(false);
   const [completed, setCompleted] = useState<{
     data: AnalysisComparisonDto;
@@ -124,20 +129,19 @@ export function AnalysisComparison({
     [],
   );
   useEffect(() => {
+    if (optionsLoading || optionsUnavailable) return;
     if ((baseHash && !base) || (targetHash && !target)) {
       cancel();
       if (!base) setBaseHash("");
       if (!target) setTargetHash("");
-      setError(
-        "A selected result is no longer available. Choose another analysis.",
-      );
+      setError({ key: "compare.selectedUnavailable" });
       setErrorRetryable(false);
     }
-  }, [baseHash, targetHash, base, target, cancel]);
+  }, [baseHash, targetHash, base, target, cancel, optionsLoading, optionsUnavailable]);
 
   const select = (side: "base" | "target", hash: string) => {
     cancel();
-    setError("");
+    setError(null);
     setErrorRetryable(false);
     if (side === "base") setBaseHash(hash);
     else setTargetHash(hash);
@@ -147,7 +151,7 @@ export function AnalysisComparison({
     const controller = new AbortController();
     pending.current = controller;
     setLoading(true);
-    setError("");
+    setError(null);
     setErrorRetryable(false);
     let reachedService = false;
     try {
@@ -161,9 +165,7 @@ export function AnalysisComparison({
       reachedService = true;
       if (pending.current !== controller) return;
       if (response.status === 404 || response.status === 410) {
-        setError(
-          "One or both saved results are no longer available. Refreshing recent analyses…",
-        );
+        setError({ message: "One or both saved results are no longer available. Refreshing recent analyses…" });
         setErrorRetryable(false);
         onUnavailable();
         return;
@@ -188,11 +190,11 @@ export function AnalysisComparison({
       setReportOpen(false);
     } catch {
       if (pending.current === controller) {
-        setError(
-          reachedService
+        setError({
+          message: reachedService
             ? "Could not compare saved analyses. The saved results are unchanged. Try again."
             : analyzerUnavailableMessage(),
-        );
+        });
         setErrorRetryable(true);
       }
     } finally {
@@ -203,7 +205,7 @@ export function AnalysisComparison({
     }
   };
 
-  if (available.length < 2) {
+  if (available.length < 2 || (initialPair && (optionsLoading || optionsUnavailable))) {
     if (optionsUnavailable) {
       return (
         <section
@@ -256,6 +258,7 @@ export function AnalysisComparison({
               : t("compare.needOneMore")}
           </p>
         </div>
+        {errorMessage && <p className="recovery-notice" role="alert">{errorMessage}</p>}
         {onAnalyzeSave && (
           <button className="button button-primary" onClick={onAnalyzeSave}>
             {noneAvailable ? t("analysis.analyzeSave") : t("compare.analyzeAnother")}
@@ -339,7 +342,7 @@ export function AnalysisComparison({
                 disabled={!base || !target}
                 onClick={() => {
                   cancel();
-                  setError("");
+                  setError(null);
                   setErrorRetryable(false);
                   setBaseHash(targetHash);
                   setTargetHash(baseHash);
@@ -363,9 +366,9 @@ export function AnalysisComparison({
         <p className="micro-copy" role="status" aria-live="polite">
           {loading ? t("compare.loading") : ""}
         </p>
-        {error && (
+        {errorMessage && (
           <div className="recovery-notice" role="alert">
-            <span>{error}</span>
+            <span>{errorMessage}</span>
             {errorRetryable && (
               <button
                 className="button button-secondary"

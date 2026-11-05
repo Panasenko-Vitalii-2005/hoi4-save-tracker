@@ -4,6 +4,10 @@ export const enIntelligence = {
   from: "From snapshot",
   to: "To snapshot",
   selectSnapshot: "Select a snapshot",
+  openComparison: "Open in Compare Saves",
+  chooseDistinctSnapshots: "Select two different snapshots to compare.",
+  sourceUnavailable: "Saved analysis unavailable",
+  analyzerBusy: "Wait for the current analysis to finish, then try opening the saved result again.",
   disclaimer:
     "Insights are based on serialized save states. They describe recorded co-occurring changes, not proven causes.",
   unknownCampaign:
@@ -150,6 +154,10 @@ export const ruIntelligence: typeof enIntelligence = {
   from: "Начальный снимок",
   to: "Конечный снимок",
   selectSnapshot: "Выберите снимок",
+  openComparison: "Открыть сравнение сохранений",
+  chooseDistinctSnapshots: "Для сравнения выберите два разных снимка.",
+  sourceUnavailable: "Сохранённый анализ недоступен",
+  analyzerBusy: "Дождитесь завершения текущего анализа и попробуйте снова открыть сохранённый результат.",
   disclaimer:
     "Выводы основаны на сохранённых состояниях игры и описывают совместно наблюдаемые изменения, а не доказанные причинно-следственные связи.",
   unknownCampaign:

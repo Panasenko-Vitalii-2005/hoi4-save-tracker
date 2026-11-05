@@ -17,6 +17,19 @@
   width: 100%;
   box-sizing: border-box;
 }
+.intelligence-snapshot-action {
+  margin-inline-start: 0.5rem;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.85em;
+}
+.intelligence-comparison-action {
+  margin-bottom: 1rem;
+}
+.intelligence-comparison-action .button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+}
 .intelligence-cards {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

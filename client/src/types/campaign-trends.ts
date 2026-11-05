@@ -34,6 +34,10 @@ export interface CampaignTrendSnapshot {
   }[];
 }
 
+export type CampaignSnapshotNavigation =
+  | { target: "snapshot"; hash: string; fileName: string }
+  | { target: "comparison"; baseHash: string; targetHash: string };
+
 export interface CampaignTrend {
   key: string;
   campaignId: string | null;
