@@ -12,6 +12,26 @@ export interface AnalysisStorageCampaign {
   latestGameDate: string | null;
 }
 
+export type AnalysisStorageUserUsage =
+  | {
+      status: 'available';
+      logicalBytes: number;
+      artifactCount: number;
+      missingCount: number;
+    }
+  | { status: 'unavailable' };
+
+export type UnpinnedDeletionPreview = Pick<
+  AnalysisStorageCampaign,
+  'analysisCount' | 'pinnedAnalysisCount' | 'sharedAnalysisCount'
+> & { confirmation: string; shareStatusReliable: boolean };
+
+export type CampaignDeletionPreview = Omit<
+  AnalysisStorageCampaign,
+  'persistedAnalysisCount' | 'resultBytes'
+> &
+  UnpinnedDeletionPreview;
+
 export interface AnalysisStorageStatus {
   /** Byte totals describe either the global store or the user's logical set. */
   storageAccounting: 'global_physical_artifacts' | 'owned_logical_artifacts';
@@ -20,6 +40,8 @@ export interface AnalysisStorageStatus {
   recentAnalysisCount: number;
   persistedAnalysisCount: number;
   persistedResultBytes: number;
+  /** Logical sizes of owned compressed artifacts, independent of the global limit. */
+  userUsage?: AnalysisStorageUserUsage;
   maxPersistedResultBytes: number;
   knownCampaignCount: number;
   unknownCampaignAnalysisCount: number;
@@ -34,5 +56,5 @@ export interface AnalysisStorageStatus {
 export interface AnalysisStorageMutationResult {
   deletedCount: number;
   items: RecentAnalysis[];
-  storage: AnalysisStorageStatus;
+  storage: AnalysisStorageStatus | null;
 }

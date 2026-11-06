@@ -73,6 +73,122 @@ describe('PersistedAnalysisResultService', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  test('measures only managed paths, without enumerating or reading results', async () => {
+    const a = hash('a');
+    const missing = hash('missing');
+    await service.save(a, result);
+    const size = (await files.stat(path())).size;
+    await files.writeFile(join(storage, `${missing}.json.gz.tmp`), 'partial');
+    const readdir = jest.spyOn(files, 'readdir');
+    const read = jest.spyOn(files, 'readFile');
+    const open = jest.spyOn(files, 'open');
+
+    const { sizes } = await service.measureArtifacts([a, missing, a]);
+
+    expect([...sizes]).toEqual([
+      [a, size],
+      [missing, 'missing'],
+    ]);
+    expect(readdir).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0][0]).toBe(path());
+  });
+
+  test('distinguishes a missing store from inaccessible artifacts', async () => {
+    const a = hash('a');
+    await expect(service.measureArtifacts([a])).resolves.toMatchObject({
+      sizes: new Map([[a, 'missing']]),
+    });
+    await service.save(a, result);
+    jest.spyOn(files, 'open').mockRejectedValue(
+      Object.assign(new Error('private filesystem detail'), {
+        code: 'EACCES',
+      }),
+    );
+    await expect(service.measureArtifacts([a])).resolves.toMatchObject({
+      sizes: new Map([[a, 'unavailable']]),
+    });
+    jest
+      .spyOn(files, 'lstat')
+      .mockRejectedValue(
+        Object.assign(new Error('private filesystem detail'), { code: 'EIO' }),
+      );
+    await expect(service.measureArtifacts([a])).resolves.toMatchObject({
+      sizes: new Map([[a, 'unavailable']]),
+    });
+  });
+
+  test.each(['deletion', 'replacement'])(
+    'reports concurrent %s during measurement as unavailable',
+    async (operation) => {
+      const a = hash('a');
+      await service.save(a, result);
+      const replacement = join(storage, 'replacement.tmp');
+      await files.writeFile(replacement, 'different artifact size');
+      const open = files.open;
+      jest.spyOn(files, 'open').mockImplementationOnce(async (...args) => {
+        const handle = await open(...args);
+        try {
+          await files.unlink(path());
+          if (operation === 'replacement')
+            await files.rename(replacement, path());
+          return handle;
+        } catch (error) {
+          await handle.close();
+          throw error;
+        }
+      });
+
+      const { sizes } = await service.measureArtifacts([a]);
+
+      expect(sizes.get(a)).toBe('unavailable');
+    },
+  );
+
+  test('rejects links at both the result path and the managed directory', async () => {
+    const a = hash('a');
+    const target = join(directory, 'other');
+    await files.mkdir(storage);
+    await files.mkdir(target);
+    const outside = join(target, `${a}.json.gz`);
+    await files.writeFile(outside, 'outside the store');
+    const link = async (
+      destination: string,
+      source: string,
+      type: 'file' | 'dir',
+    ) => {
+      if (process.platform !== 'win32') {
+        await files.symlink(destination, source, type);
+        return;
+      }
+      // Creating Windows reparse points may require privileges in the test sandbox.
+      const stat = await files.lstat(destination, { bigint: true });
+      stat.mode = 0o120777n;
+      const lstat = files.lstat;
+      return jest
+        .spyOn(files, 'lstat')
+        .mockImplementation((entry, options) =>
+          entry === source ? Promise.resolve(stat) : lstat(entry, options),
+        );
+    };
+    const artifactLink = await link(outside, path(), 'file');
+    const open = jest.spyOn(files, 'open');
+    expect((await service.measureArtifacts([a])).sizes.get(a)).toBe(
+      'unavailable',
+    );
+    expect(open).not.toHaveBeenCalled();
+
+    if (artifactLink) artifactLink.mockRestore();
+    else await files.unlink(path());
+    await files.rmdir(storage);
+    await link(target, storage, 'dir');
+    expect((await service.measureArtifacts([a])).sizes.get(a)).toBe(
+      'unavailable',
+    );
+    expect(open).not.toHaveBeenCalled();
+  });
+
   test('round-trips additive Economy fields without normalizing serialized inconsistencies', async () => {
     result.economy = parseEconomy(economyFixture('C'));
     await service.save(hash('economy'), result);

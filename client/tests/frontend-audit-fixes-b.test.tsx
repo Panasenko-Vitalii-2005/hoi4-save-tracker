@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { SingleSaveReport } from "@/components/reports/SingleSaveReport";
 import { RecentAnalyses } from "@/components/analyzer/RecentAnalyses";
 import { AnalysisStorageManagement } from "@/components/analyzer/AnalysisStorageManagement";
+import { AuthenticatedAccount } from "@/components/auth/authenticated-account";
+import { STORAGE_ACCOUNT_BOUND_HEADER } from "@/lib/api-client";
 import { DivisionTable } from "@/components/analyzer/DivisionTable";
 import { i18n } from "@/i18n";
 import type { AnalyzeResult, CountryStats, RecentAnalysis, DivisionSummary, DivisionTemplateCatalogEntry } from "@/types";
@@ -27,6 +29,8 @@ const result = (rows: CountryStats[], gameDate = "1941.7.1"): AnalyzeResult => (
   navalLosses: [], navalLossSummaries: [], navalKills: [], navalKillSummaries: [], navalKillerShipSummaries: [],
 });
 const campaignId = "0731c3c7-035e-46b1-b07b-6c35b27e8dc2";
+const account = "11111111-1111-4111-8111-111111111111";
+const bound = { headers: { [STORAGE_ACCOUNT_BOUND_HEADER]: "1" } };
 const storageStatus = {
   storageAccounting: "owned_logical_artifacts",
   storageLimitScope: "global_physical_artifacts",
@@ -77,11 +81,15 @@ describe("Package B rendered localization", () => {
     vi.stubGlobal("fetch", vi.fn(async (url, init) => {
       const path = String(url);
       if (path === "/api/analyze/recent") return Response.json({ items: entries });
-      if (path === "/api/analyze/storage") return failStorage ? new Response(null, { status: 503 }) : Response.json(storageStatus);
+      if (path === "/api/analyze/storage") return failStorage ? new Response(null, { status: 503, ...bound }) : Response.json(storageStatus, bound);
+      if (path === `/api/analyze/storage/campaign/${campaignId}/preview`)
+        return Response.json({ ...storageStatus.campaigns[0], confirmation: "f".repeat(64), shareStatusReliable: true }, bound);
+      if (path === "/api/analyze/storage/unpinned/preview")
+        return Response.json({ analysisCount: 1, pinnedAnalysisCount: 1, sharedAnalysisCount: 0, confirmation: "f".repeat(64), shareStatusReliable: true }, bound);
       if (path.startsWith("/api/analyze/storage/") && init?.method === "DELETE") {
         if (failCleanup) return new Response(null, { status: 503 });
         entries = [];
-        return Response.json({ deletedCount: 2, items: [], storage: storageStatus });
+        return Response.json({ deletedCount: 2, items: [], storage: storageStatus }, bound);
       }
       if (path === `/api/analyze/recent/${entry.hash}` && init?.method === "PATCH") {
         entries = entries.map(item => ({ ...item, pinned: JSON.parse(String(init.body)).pinned }));
@@ -102,11 +110,11 @@ describe("Package B rendered localization", () => {
   const language = async (value: string) => { await act(async () => i18n.changeLanguage(value)); };
   const click = async (selector: string) => { await act(async () => container.querySelector<HTMLElement>(selector)!.click()); };
   const renderHistory = async (openingHash: string | null = null) => {
-    await act(async () => root.render(<RecentAnalyses refreshVersion={0} onOpen={() => {}} openingHash={openingHash} />));
+    await act(async () => root.render(<AuthenticatedAccount.Provider value={account}><RecentAnalyses refreshVersion={0} onOpen={() => {}} openingHash={openingHash} /></AuthenticatedAccount.Provider>));
   };
   const renderStorage = async () => {
-    await act(async () => root.render(<AnalysisStorageManagement items={entries} refreshVersion={0} disabled={false}
-      onBusyChange={() => {}} onChanged={() => {}} />));
+    await act(async () => root.render(<AuthenticatedAccount.Provider value={account}><AnalysisStorageManagement items={entries} refreshVersion={0} disabled={false}
+      onBusyChange={() => {}} onChanged={() => {}} /></AuthenticatedAccount.Provider>));
   };
 
   test.each(["en", "ru"])("%s report translates headings, notes, metrics and keeps save data", async locale => {
@@ -206,7 +214,7 @@ describe("Package B rendered localization", () => {
     expect(container.querySelector('[role="dialog"]')!.textContent).toContain("Не удалось удалить сохранённые анализы");
   });
   test.each([0, 1, 2, 5, 21])("Russian storage plural forms reflect count %s", async count => {
-    vi.mocked(fetch).mockResolvedValue(Response.json({ ...storageStatus, persistedAnalysisCount: count }));
+    vi.mocked(fetch).mockResolvedValue(Response.json({ ...storageStatus, persistedAnalysisCount: count }, bound));
     await language("ru");
     await renderStorage();
     const ending = count === 1 || count === 21 ? "сохранённый результат" : count === 2 ? "сохранённых результата" : "сохранённых результатов";

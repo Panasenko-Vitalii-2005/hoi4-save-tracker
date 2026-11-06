@@ -136,6 +136,10 @@ export class RecentAnalysesService implements OnApplicationBootstrap {
     });
   }
 
+  metadataSnapshot(): RecentAnalysis[] {
+    return this.items.map((item) => ({ ...item }));
+  }
+
   storageStatus(): Promise<AnalysisStorageStatus> {
     return this.enqueue(async () => {
       await this.reconcile();

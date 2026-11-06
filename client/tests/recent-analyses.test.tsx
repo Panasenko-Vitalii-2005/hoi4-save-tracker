@@ -3,6 +3,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AnalyzerTab } from "../src/components/analyzer/AnalyzerTab";
 import { RecentAnalyses } from "../src/components/analyzer/RecentAnalyses";
+import { AnalysisStorageManagement } from "../src/components/analyzer/AnalysisStorageManagement";
+import { AuthGate } from "../src/components/auth/AuthGate";
+import { AuthenticatedAccount, notifyAuthAccountChanged } from "../src/components/auth/authenticated-account";
+import { EXPECTED_STORAGE_ACCOUNT_HEADER, STORAGE_ACCOUNT_BOUND_HEADER } from "../src/lib/api-client";
+import { i18n } from "../src/i18n";
 import { seedCsrfCookie } from "./auth-fixture";
 import { installUploadXhrUsingFetchFixtures } from "./xhr-fixture";
 
@@ -24,6 +29,12 @@ const entry = {
   pinned: false,
 };
 const campaignId = "0731c3c7-035e-46b1-b07b-6c35b27e8dc2";
+const accountId = "11111111-1111-4111-8111-111111111111";
+const confirmation = "f".repeat(64);
+const bound = (response: Response) => {
+  response.headers.set(STORAGE_ACCOUNT_BOUND_HEADER, "1");
+  return response;
+};
 const storageStatus = {
   storageAccounting: "owned_logical_artifacts",
   storageLimitScope: "global_physical_artifacts",
@@ -165,6 +176,8 @@ describe("Recent Analyses", () => {
   let managementRequests: typeof openRequests;
   let storageRequests: typeof openRequests;
   let storageStatusHandler: () => Promise<Response>;
+  let previewHandler: () => Response;
+  let unpinnedPreviewHandler: () => Response;
 
   beforeEach(() => {
     seedCsrfCookie();
@@ -176,6 +189,8 @@ describe("Recent Analyses", () => {
     managementRequests = [];
     storageRequests = [];
     storageStatusHandler = () => Promise.resolve(Response.json(storageStatus));
+    previewHandler = () => Response.json({ ...storageStatus.campaigns[0], confirmation, shareStatusReliable: true });
+    unpinnedPreviewHandler = () => Response.json({ analysisCount: 1, pinnedAnalysisCount: 1, sharedAnalysisCount: 0, confirmation, shareStatusReliable: true });
     vi.stubGlobal(
       "confirm",
       vi.fn(() => true),
@@ -183,14 +198,18 @@ describe("Recent Analyses", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => {
-        if (url === "/api/analyze/storage") return storageStatusHandler();
+        if (url === "/api/analyze/storage") return storageStatusHandler().then(bound);
+        if (url === `/api/analyze/storage/campaign/${campaignId}/preview`)
+          return Promise.resolve(bound(previewHandler()));
+        if (url === "/api/analyze/storage/unpinned/preview")
+          return Promise.resolve(bound(unpinnedPreviewHandler()));
         if (
           url.startsWith("/api/analyze/storage/") &&
           init?.method === "DELETE"
         )
           return new Promise<Response>((resolve, reject) =>
             storageRequests.push({ url, init, resolve, reject }),
-          );
+          ).then(bound);
         if (url === "/api/analyze/recent")
           return new Promise<Response>((resolve, reject) =>
             historyRequests.push({ resolve, reject }),
@@ -231,7 +250,9 @@ describe("Recent Analyses", () => {
   const render = async (version = 0) => {
     await act(async () =>
       root.render(
-        <RecentAnalyses refreshVersion={version} onOpen={() => {}} />,
+        <AuthenticatedAccount.Provider value={accountId}>
+          <RecentAnalyses refreshVersion={version} onOpen={() => {}} />
+        </AuthenticatedAccount.Provider>,
       ),
     );
   };
@@ -962,6 +983,47 @@ describe("Recent Analyses", () => {
     expect(storage.querySelector("progress")).toBeNull();
   });
 
+  test("shows the account's compressed bytes and known missing files in English and Russian", async () => {
+    storageStatusHandler = () => Promise.resolve(Response.json({
+      ...storageStatus,
+      userUsage: { status: "available", logicalBytes: 1536, artifactCount: 1, missingCount: 2 },
+    }));
+    await render();
+    await respond(0, [entry]);
+    const storage = container.querySelector(".analyzer-storage")!;
+    expect(storage.textContent).toContain("Your compressed results: 1.5 KiB");
+    expect(storage.textContent).toContain("Missing result files: 2");
+    expect(storage.textContent).not.toContain("86 MiB");
+
+    try {
+      await act(async () => { await i18n.changeLanguage("ru"); });
+      expect(storage.textContent).toContain("Ваши сжатые результаты: 1,5 KiB");
+      expect(storage.textContent).toContain("Отсутствующие файлы результатов: 2");
+    } finally {
+      await act(async () => { await i18n.changeLanguage("en"); });
+    }
+  });
+
+  test.each([
+    { status: "unavailable" },
+    { status: "available", logicalBytes: 0, artifactCount: 0 },
+  ])("does not show a partial or zero total for unavailable or malformed usage %j", async (userUsage) => {
+    storageStatusHandler = () => Promise.resolve(Response.json({
+      ...storageStatus,
+      persistedAnalysisCount: 0,
+      persistedResultBytes: 0,
+      userUsage,
+    }));
+    await render();
+    await respond(0, [entry]);
+    const storage = container.querySelector(".analyzer-storage")!;
+
+    expect(storage.textContent).toContain("Your storage usage is unavailable");
+    expect(storage.textContent).not.toContain("0 B");
+    expect(storage.textContent).not.toContain("0 stored results");
+    expect(storage.textContent).toContain("Manage storage");
+  });
+
   test("storage confirmation returns focus to its trigger when cancelled", async () => {
     await render();
     await respond(0, [entry]);
@@ -1012,7 +1074,7 @@ describe("Recent Analyses", () => {
       `/api/analyze/storage/campaign/${campaignId}`,
     );
     expect(storageRequests[0].init?.body).toBe(
-      JSON.stringify({ includePinned: true }),
+      JSON.stringify({ includePinned: true, confirmation }),
     );
     const emptyStatus = {
       ...storageStatus,
@@ -1036,6 +1098,123 @@ describe("Recent Analyses", () => {
     expect(document.querySelector("#storage-confirm-title")).toBeNull();
     expect(section().textContent).toContain("2 saved analyses deleted.");
     expect(section().querySelector("tbody tr")).toBeNull();
+  });
+
+  test("uses the server deletion preview and requires a fresh confirmation after scope drift", async () => {
+    previewHandler = () => Response.json({
+      ...storageStatus.campaigns[0], analysisCount: 3, pinnedAnalysisCount: 0,
+      confirmation, shareStatusReliable: true,
+    });
+    await render();
+    await respond(0, [entry]);
+    const trigger = section().querySelector<HTMLButtonElement>(".analyzer-storage-actions button")!;
+    await act(async () => trigger.click());
+    expect(document.querySelector("#storage-confirm-description")?.textContent).toContain("3 analyses");
+    await act(async () => document.querySelector<HTMLButtonElement>(".storage-confirm-actions .analyzer-storage-destructive")!.click());
+    await act(async () => storageRequests[0].resolve(Response.json({ code: "CAMPAIGN_DELETION_SCOPE_CHANGED" }, { status: 409 })));
+    expect(document.querySelector("#storage-confirm-title")).toBeNull();
+    expect(section().textContent).toContain("The campaign deletion scope changed");
+    expect(storageRequests).toHaveLength(1);
+    await respond(1, [entry]);
+
+    previewHandler = () => Response.json({
+      ...storageStatus.campaigns[0], analysisCount: 4, pinnedAnalysisCount: 0,
+      confirmation: "e".repeat(64), shareStatusReliable: true,
+    });
+    await act(async () => trigger.click());
+    expect(document.querySelector("#storage-confirm-description")?.textContent).toContain("4 analyses");
+  });
+
+  test("replaces an earlier total with unavailable on a bound measurement error", async () => {
+    await render();
+    await respond(0, [entry]);
+    expect(section().textContent).toContain("86 MiB logical result data");
+    storageStatusHandler = () => Promise.resolve(Response.json({ userUsage: { status: "unavailable" } }, { status: 503 }));
+    await render(1);
+    expect(section().textContent).toContain("Your storage usage is unavailable");
+    expect(section().textContent).not.toMatch(/86 MiB|0 B/);
+  });
+
+  test("keeps campaign and unpinned cleanup available with 1001 owned analyses and no byte measurement", async () => {
+    storageStatusHandler = () => Promise.resolve(Response.json({ userUsage: { status: "unavailable" } }, { status: 503 }));
+    unpinnedPreviewHandler = () => Response.json({ analysisCount: 1000, pinnedAnalysisCount: 1, sharedAnalysisCount: 0, confirmation, shareStatusReliable: true });
+    const items = Array.from({ length: 1001 }, (_, index) => ({
+      ...entry, hash: index.toString(16).padStart(64, "0"), campaignId, pinned: index === 0,
+    }));
+    await act(async () => root.render(
+      <AuthenticatedAccount.Provider value={accountId}>
+        <AnalysisStorageManagement items={items} refreshVersion={0} disabled={false} onBusyChange={() => {}} onChanged={() => {}} />
+      </AuthenticatedAccount.Provider>,
+    ));
+    expect(container.textContent).toContain("Storage status unavailable");
+    expect(container.textContent).not.toMatch(/logical result data|Shared artifact-store limit/);
+    const actions = [...container.querySelectorAll<HTMLButtonElement>(".analyzer-storage-actions button")];
+    expect(actions.map((button) => button.textContent)).toEqual(["Delete campaign", "Review unpinned analyses"]);
+
+    await act(async () => actions[0].click());
+    expect(document.querySelector("#storage-confirm-description")?.textContent).toContain("2 analyses");
+    expect(storageRequests).toHaveLength(0);
+    await act(async () => document.querySelector<HTMLButtonElement>(".storage-confirm-actions .button-secondary")!.click());
+    await act(async () => actions[1].click());
+    expect(document.querySelector("#storage-confirm-description")?.textContent).toContain("1000 analyses");
+    expect(storageRequests).toHaveLength(0);
+    await act(async () => document.querySelector<HTMLButtonElement>(".storage-confirm-actions .analyzer-storage-destructive")!.click());
+    expect(storageRequests[0].url).toBe("/api/analyze/storage/unpinned");
+    expect(storageRequests[0].init?.body).toBe(JSON.stringify({ confirmation }));
+  });
+
+  test("a cookie switch in another tab with disabled localStorage cannot render its usage under the stale account", async () => {
+    const second = "22222222-2222-4222-8222-222222222222";
+    let cookiePrincipal = accountId;
+    const requests: (string | null)[] = [];
+    const user = () => ({ id: cookiePrincipal, email: `${cookiePrincipal === accountId ? "alice" : "bob"}@example.test`, createdAt: "2026" });
+    const app = (version: number) => (
+      <AuthGate><AnalysisStorageManagement items={[]} refreshVersion={version} disabled={false} onBusyChange={() => {}} onChanged={() => {}} /></AuthGate>
+    );
+    const localStorage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("disabled"); });
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/auth/me") return Response.json({ user: user() });
+      const expected = new Headers(init?.headers).get(EXPECTED_STORAGE_ACCOUNT_HEADER);
+      requests.push(expected);
+      if (expected !== cookiePrincipal)
+        return Response.json({ code: "STORAGE_ACCOUNT_MISMATCH" }, { status: 403 });
+      return bound(Response.json({ ...storageStatus, userUsage: {
+        status: "available", logicalBytes: expected === accountId ? 17 : 31, artifactCount: 1, missingCount: 0,
+      } }));
+    }));
+    try {
+      await act(async () => root.render(app(0)));
+      expect(container.textContent).toContain("alice@example.test");
+      expect(container.textContent).toContain("17 B");
+      cookiePrincipal = second;
+      notifyAuthAccountChanged();
+      expect(container.textContent).toContain("alice@example.test");
+      await act(async () => root.render(app(1)));
+      expect(requests).toEqual([accountId, accountId, second]);
+      expect(container.textContent).toContain("bob@example.test");
+      expect(container.textContent).toContain("31 B");
+      expect(container.textContent).not.toContain("alice@example.test");
+    } finally {
+      localStorage.mockRestore();
+    }
+  });
+
+  test("ignores an old account's delayed JSON and an unbound response from a legacy backend", async () => {
+    const second = "22222222-2222-4222-8222-222222222222";
+    let finishOld!: (value: unknown) => void;
+    const old = bound(Response.json(storageStatus));
+    vi.spyOn(old, "json").mockImplementation(() => new Promise((resolve) => { finishOld = resolve; }));
+    const view = (id: string) => (
+      <AuthenticatedAccount.Provider value={id}>
+        <AnalysisStorageManagement items={[]} refreshVersion={0} disabled={false} onBusyChange={() => {}} onChanged={() => {}} />
+      </AuthenticatedAccount.Provider>
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(old).mockResolvedValueOnce(Response.json(storageStatus)));
+    await act(async () => root.render(view(accountId)));
+    await act(async () => root.render(view(second)));
+    await act(async () => finishOld({ ...storageStatus, userUsage: { status: "available", logicalBytes: 17, artifactCount: 1, missingCount: 0 } }));
+    expect(container.textContent).toContain("Storage status unavailable");
+    expect(container.textContent).not.toMatch(/17 B|86 MiB/);
   });
 
   test("unpinned cleanup protects pins and uses an explicit confirmation", async () => {
@@ -1064,6 +1243,7 @@ describe("Recent Analyses", () => {
     );
     expect(storageRequests[0].url).toBe("/api/analyze/storage/unpinned");
     expect(storageRequests[0].init?.method).toBe("DELETE");
+    expect(storageRequests[0].init?.body).toBe(JSON.stringify({ confirmation }));
   });
 
   test("cleanup failure preserves rows, hides server details and permits retry", async () => {

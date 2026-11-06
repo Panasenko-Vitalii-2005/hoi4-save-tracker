@@ -64,11 +64,13 @@ describe('HTTP security configuration', () => {
         'Content-Type',
         'X-CSRF-Token',
         'X-Expected-Batch-Account',
+        'X-Expected-Storage-Account',
       ],
       exposedHeaders: [
         'X-Analysis-Hash',
         'X-Analysis-Persistence',
         'Retry-After',
+        'X-Storage-Account-Bound',
       ],
     });
   });

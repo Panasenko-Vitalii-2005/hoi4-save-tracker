@@ -4,6 +4,9 @@ export const SESSION_EXPIRED_EVENT = "hoi4:session-expired";
 export const CSRF_REJECTED_EVENT = "hoi4:csrf-rejected";
 export const BATCH_ACCOUNT_MISMATCH_EVENT = "hoi4:batch-account-mismatch";
 export const EXPECTED_BATCH_ACCOUNT_HEADER = "X-Expected-Batch-Account";
+export const STORAGE_ACCOUNT_MISMATCH_EVENT = "hoi4:storage-account-mismatch";
+export const EXPECTED_STORAGE_ACCOUNT_HEADER = "X-Expected-Storage-Account";
+export const STORAGE_ACCOUNT_BOUND_HEADER = "X-Storage-Account-Bound";
 
 const CSRF_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 let csrfBootstrap: Promise<string> | null = null;
@@ -81,6 +84,8 @@ async function announceAuthFailure(
     if (body.code === "CSRF_INVALID") window.dispatchEvent(new Event(CSRF_REJECTED_EVENT));
     if (access === "private" && body.code === "BATCH_ACCOUNT_MISMATCH")
       window.dispatchEvent(new Event(BATCH_ACCOUNT_MISMATCH_EVENT));
+    if (access === "private" && body.code === "STORAGE_ACCOUNT_MISMATCH")
+      window.dispatchEvent(new Event(STORAGE_ACCOUNT_MISMATCH_EVENT));
   }
   // Never replay an unsafe operation automatically after either failure.
 }

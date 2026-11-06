@@ -57,9 +57,27 @@ export class AnalysisOwnershipService {
     return this.ownership.hasOwnership(userId, this.hash(analysisHash));
   }
 
-  async listForUser(userId: string): Promise<AnalysisOwnership[]> {
-    return (await this.ownership.listForUser(userId)).map((row) =>
+  async listForUser(
+    userId: string,
+    limit?: number,
+  ): Promise<AnalysisOwnership[]> {
+    return (await this.ownership.listForUser(userId, limit)).map((row) =>
       this.toOwnership(row),
+    );
+  }
+
+  withLockedOwnership<T>(
+    userId: string,
+    work: (
+      rows: AnalysisOwnership[],
+      remove: (hashes: readonly string[]) => Promise<string[]>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    return this.ownership.withLockedOwnership(userId, (rows, remove) =>
+      work(
+        rows.map((row) => this.toOwnership(row)),
+        (hashes) => remove([...new Set(hashes.map((hash) => this.hash(hash)))]),
+      ),
     );
   }
 

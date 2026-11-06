@@ -92,6 +92,12 @@ The persistence implementation is single-process. Do not run multiple backend in
 
 The important routes are documented in the [root README](../README.md#important-api-routes). Internal telemetry routes under `/api/records` and `/api/soldiers` support the optional Python tracker and are separate from persisted Campaign Trends.
 
+`GET /api/analyze/storage` retains the legacy numeric response for clients that omit `X-Expected-Storage-Account`. A client using `userUsage` sends that header and accepts the response only when it carries `X-Storage-Account-Bound: 1`. The server checks the expected account against the authenticated session before reading storage. Unreadable totals or an exhausted measurement budget return HTTP 503 without numeric totals. A bound response also reports `userUsage.status: unavailable`.
+
+A storage measurement reads up to 1,001 ownership rows across at most 11 database pages. The extra row detects an inventory larger than the 1,000-artifact measurement budget. Campaign counts recover missing summaries from readable artifacts and fail closed when a read is uncertain. Concurrent reads for the same account share only in-flight work. A disconnect does not cancel a measurement another caller may need. This budget limits read work and does not restrict uploads or retention.
+
+Campaign cleanup requires a bound request to `GET /api/analyze/storage/campaign/:campaignId/preview`, then a bound `DELETE` to the campaign route with `includePinned` and the returned `confirmation`. For unpinned cleanup, use the bound `GET /api/analyze/storage/unpinned/preview` and send its `confirmation` in the bound `DELETE /api/analyze/storage/unpinned`. These previews remain independent of the byte measurement. HTTP 409 means the scope must be confirmed again. An old frontend can still read storage and use its existing unbound unpinned cleanup, but campaign deletion requires the new protocol. A new frontend declines unbound responses from an old backend. If an account-bound cleanup succeeds but its storage refresh fails, the response contains the deletion result with `storage: null`.
+
 ## Persistence safety
 
 Original multipart uploads are temporary and are not part of Recent persistence. Result artifacts are named by validated SHA-256, compressed with gzip, and written through an exclusive temporary file plus fsync and atomic rename. Storage inventory accepts only recognized regular files and does not follow symbolic links.

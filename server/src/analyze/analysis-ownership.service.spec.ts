@@ -2,6 +2,7 @@ import type { QueryResult } from 'pg';
 import {
   DatabaseService,
   DatabaseUnavailableError,
+  type DatabaseExecutor,
 } from '../database/database.service';
 import { AnalysisOwnershipRepository } from './analysis-ownership.repository';
 import { AnalysisOwnershipService } from './analysis-ownership.service';
@@ -21,16 +22,66 @@ function result<Row extends Record<string, unknown>>(
 describe('analysis ownership repository and service', () => {
   const userId = '11111111-1111-4111-8111-111111111111';
   const hash = 'a'.repeat(64);
-  let database: { query: jest.Mock };
+  let database: { query: jest.Mock; transaction: jest.Mock };
   let repository: AnalysisOwnershipRepository;
   let service: AnalysisOwnershipService;
 
   beforeEach(() => {
-    database = { query: jest.fn() };
+    database = { query: jest.fn(), transaction: jest.fn() };
     repository = new AnalysisOwnershipRepository(
       database as unknown as DatabaseService,
     );
     service = new AnalysisOwnershipService(repository);
+  });
+
+  test('campaign removal locks the account and its ownership rows before reading and deleting through one transaction', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce(result([]))
+      .mockResolvedValueOnce(result([]))
+      .mockResolvedValueOnce(
+        result([
+          {
+            analysisHash: hash,
+            pinned: true,
+            fileName: null,
+            analyzedAt: new Date('2026-01-01'),
+          },
+        ]),
+      )
+      .mockResolvedValueOnce(result([{ analysisHash: hash }]));
+    database.transaction.mockImplementation(
+      (work: (client: DatabaseExecutor) => Promise<unknown>) => work({ query }),
+    );
+    await expect(
+      service.withLockedOwnership(userId, (rows, remove) => {
+        expect(rows).toEqual([
+          expect.objectContaining({ analysisHash: hash, pinned: true }),
+        ]);
+        return remove([hash]);
+      }),
+    ).resolves.toEqual([hash]);
+    expect(query).toHaveBeenNthCalledWith(
+      1,
+      'SELECT id FROM users WHERE id = $1 FOR UPDATE',
+      [userId],
+    );
+    expect(query).toHaveBeenNthCalledWith(
+      2,
+      'SELECT 1 FROM analysis_ownership WHERE user_id = $1 FOR UPDATE',
+      [userId],
+    );
+    expect(query).toHaveBeenNthCalledWith(
+      3,
+      expect.stringContaining('WHERE owned.user_id = $1'),
+      [userId, null, null],
+    );
+    expect(query).toHaveBeenNthCalledWith(
+      4,
+      expect.stringContaining('DELETE FROM analysis_ownership'),
+      [userId, [hash]],
+    );
+    expect(database.query).not.toHaveBeenCalled();
   });
 
   test('creates ownership idempotently with normalized analysis identity', async () => {

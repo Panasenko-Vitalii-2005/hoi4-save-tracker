@@ -47,8 +47,28 @@ export class MemoryOwnership {
     );
   }
 
-  listForUser(userId: string) {
-    return Promise.resolve([...(this.users.get(userId)?.values() ?? [])]);
+  listForUser(userId: string, limit?: number) {
+    return Promise.resolve(
+      [...(this.users.get(userId)?.values() ?? [])].slice(0, limit),
+    );
+  }
+
+  async withLockedOwnership<T>(
+    userId: string,
+    work: (
+      rows: AnalysisOwnership[],
+      remove: (hashes: readonly string[]) => Promise<string[]>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const entries = this.users.get(userId);
+    const removed = new Set<string>();
+    const result = await work(await this.listForUser(userId), (hashes) => {
+      const owned = hashes.filter((hash) => entries?.has(hash));
+      for (const hash of owned) removed.add(hash);
+      return Promise.resolve(owned);
+    });
+    for (const hash of removed) entries?.delete(hash);
+    return result;
   }
 
   hasOwnership(userId: string, hash: string) {

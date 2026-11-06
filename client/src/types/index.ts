@@ -30,12 +30,32 @@ export interface AnalysisStorageCampaign {
   latestGameDate: string | null;
 }
 
+export type AnalysisStorageUserUsage =
+  | {
+      status: "available";
+      logicalBytes: number;
+      artifactCount: number;
+      missingCount: number;
+    }
+  | { status: "unavailable" };
+
+export type UnpinnedDeletionPreview = Pick<
+  AnalysisStorageCampaign,
+  "analysisCount" | "pinnedAnalysisCount" | "sharedAnalysisCount"
+> & { confirmation: string; shareStatusReliable: boolean };
+
+export type CampaignDeletionPreview = Omit<
+  AnalysisStorageCampaign,
+  "persistedAnalysisCount" | "resultBytes"
+> & UnpinnedDeletionPreview;
+
 export interface AnalysisStorageStatus {
   storageAccounting: "owned_logical_artifacts";
   storageLimitScope: "global_physical_artifacts";
   recentAnalysisCount: number;
   persistedAnalysisCount: number;
   persistedResultBytes: number;
+  userUsage?: AnalysisStorageUserUsage;
   maxPersistedResultBytes: number;
   knownCampaignCount: number;
   unknownCampaignAnalysisCount: number;
@@ -50,7 +70,7 @@ export interface AnalysisStorageStatus {
 export interface AnalysisStorageMutationResult {
   deletedCount: number;
   items: RecentAnalysis[];
-  storage: AnalysisStorageStatus;
+  storage: AnalysisStorageStatus | null;
 }
 
 export interface SaveRecord {

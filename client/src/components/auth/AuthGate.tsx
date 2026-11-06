@@ -4,6 +4,7 @@ import {
   BATCH_ACCOUNT_MISMATCH_EVENT,
   CSRF_REJECTED_EVENT,
   SESSION_EXPIRED_EVENT,
+  STORAGE_ACCOUNT_MISMATCH_EVENT,
 } from "@/lib/api-client";
 import { useAppTranslation } from "@/i18n";
 import { rateLimitMessage } from "@/lib/rate-limit";
@@ -242,11 +243,13 @@ export function AuthGate({ children }: { children: ReactNode }) {
     window.addEventListener(SESSION_EXPIRED_EVENT, endSession);
     window.addEventListener(CSRF_REJECTED_EVENT, csrfFailure);
     window.addEventListener(BATCH_ACCOUNT_MISMATCH_EVENT, recheckAccount);
+    window.addEventListener(STORAGE_ACCOUNT_MISMATCH_EVENT, recheckAccount);
     window.addEventListener("storage", accountChanged);
     return () => {
       window.removeEventListener(SESSION_EXPIRED_EVENT, endSession);
       window.removeEventListener(CSRF_REJECTED_EVENT, csrfFailure);
       window.removeEventListener(BATCH_ACCOUNT_MISMATCH_EVENT, recheckAccount);
+      window.removeEventListener(STORAGE_ACCOUNT_MISMATCH_EVENT, recheckAccount);
       window.removeEventListener("storage", accountChanged);
     };
   }, [recheckAccount, t]);

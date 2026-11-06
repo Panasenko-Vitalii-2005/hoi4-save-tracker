@@ -3,6 +3,8 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
+  Headers,
   HttpException,
   HttpStatus,
   Logger,
@@ -35,12 +37,17 @@ import { validateSaveFileFormat } from '../hoi4/save-container';
 import { SaveInputError } from '../hoi4/save-input.error';
 import {
   BindBatchAccount,
+  BindStorageAccount,
+  EXPECTED_STORAGE_ACCOUNT_HEADER,
   LocalSaveInput,
 } from '../auth/route-access.decorator';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SafeUserDto } from '../auth/auth.types';
 import { AnalysisOwnershipService } from './analysis-ownership.service';
-import { UserAnalysesService } from './user-analyses.service';
+import {
+  CampaignDeletionScopeChangedError,
+  UserAnalysesService,
+} from './user-analyses.service';
 import {
   historySummary,
   readOwnedHistory,
@@ -65,6 +72,16 @@ interface UploadedSave {
   path: string;
   originalname: string;
   size: number;
+}
+
+function deletionScopeConflict(code = 'CAMPAIGN_DELETION_SCOPE_CHANGED') {
+  return new HttpException(
+    {
+      code,
+      message: 'Deletion scope changed',
+    },
+    HttpStatus.CONFLICT,
+  );
 }
 
 @Controller('api/analyze')
@@ -135,27 +152,66 @@ export class AnalyzeController {
   }
 
   @Get('storage')
-  async storage(@CurrentUser() currentUser: SafeUserDto) {
+  @Header('Cache-Control', 'no-store')
+  @BindStorageAccount('optional')
+  async storage(
+    @CurrentUser() currentUser: SafeUserDto,
+    @Headers(EXPECTED_STORAGE_ACCOUNT_HEADER) expectedAccount?: string,
+  ) {
     try {
-      return await this.userAnalyses.storageStatus(currentUser.id);
+      return await this.storageResponse(
+        currentUser.id,
+        expectedAccount !== undefined,
+        false,
+      );
     } catch {
       throw new HttpException(
-        'Could not read local analysis storage',
+        expectedAccount === undefined
+          ? 'Could not read local analysis storage'
+          : {
+              message: 'Could not read local analysis storage',
+              userUsage: { status: 'unavailable' },
+            },
         HttpStatus.SERVICE_UNAVAILABLE,
       );
     }
   }
 
   @Delete('storage/unpinned')
-  async deleteUnpinned(@CurrentUser() currentUser: SafeUserDto) {
+  @BindStorageAccount('optional')
+  async deleteUnpinned(
+    @CurrentUser() currentUser: SafeUserDto,
+    @Headers(EXPECTED_STORAGE_ACCOUNT_HEADER) expectedAccount?: string,
+    @Body('confirmation') confirmation?: unknown,
+  ) {
+    if (
+      expectedAccount !== undefined &&
+      (typeof confirmation !== 'string' ||
+        normalizeAnalysisHash(confirmation) !== confirmation)
+    )
+      throw new HttpException(
+        'Provide an unpinned deletion confirmation',
+        HttpStatus.BAD_REQUEST,
+      );
     try {
-      const deleted = await this.userAnalyses.deleteUnpinned(currentUser.id);
+      const deleted = await this.userAnalyses.deleteUnpinned(
+        currentUser.id,
+        expectedAccount !== undefined && typeof confirmation === 'string'
+          ? confirmation
+          : undefined,
+      );
       return {
         deletedCount: deleted.length,
         items: await this.userAnalyses.list(currentUser.id),
-        storage: await this.userAnalyses.storageStatus(currentUser.id),
+        storage: await this.storageResponse(
+          currentUser.id,
+          expectedAccount !== undefined,
+          true,
+        ),
       };
-    } catch {
+    } catch (error: unknown) {
+      if (error instanceof CampaignDeletionScopeChangedError)
+        throw deletionScopeConflict('UNPINNED_DELETION_SCOPE_CHANGED');
       throw new HttpException(
         'Could not delete unpinned analyses',
         HttpStatus.SERVICE_UNAVAILABLE,
@@ -163,7 +219,45 @@ export class AnalyzeController {
     }
   }
 
+  @Get('storage/unpinned/preview')
+  @Header('Cache-Control', 'no-store')
+  @BindStorageAccount('required')
+  async previewUnpinnedDeletion(@CurrentUser() currentUser: SafeUserDto) {
+    try {
+      return await this.userAnalyses.previewUnpinnedDeletion(currentUser.id);
+    } catch {
+      throw new HttpException(
+        'Could not verify unpinned deletion scope',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+  }
+
+  @Get('storage/campaign/:campaignId/preview')
+  @Header('Cache-Control', 'no-store')
+  @BindStorageAccount('required')
+  async previewCampaignDeletion(
+    @CurrentUser() currentUser: SafeUserDto,
+    @Param('campaignId') campaignId: string,
+  ) {
+    const key = normalizeCampaignId(campaignId);
+    if (!key)
+      throw new HttpException('Invalid campaign id', HttpStatus.BAD_REQUEST);
+    try {
+      return await this.userAnalyses.previewCampaignDeletion(
+        currentUser.id,
+        key,
+      );
+    } catch {
+      throw new HttpException(
+        'Could not verify campaign deletion scope',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+  }
+
   @Delete('storage/campaign/:campaignId')
+  @BindStorageAccount('required')
   async deleteCampaign(
     @CurrentUser() currentUser: SafeUserDto,
     @Param('campaignId') campaignId: string,
@@ -176,12 +270,15 @@ export class AnalyzeController {
       !body ||
       typeof body !== 'object' ||
       Array.isArray(body) ||
-      Object.keys(body).length !== 1 ||
+      Object.keys(body).length !== 2 ||
       !('includePinned' in body) ||
-      typeof body.includePinned !== 'boolean'
+      typeof body.includePinned !== 'boolean' ||
+      !('confirmation' in body) ||
+      typeof body.confirmation !== 'string' ||
+      normalizeAnalysisHash(body.confirmation) !== body.confirmation
     )
       throw new HttpException(
-        'Provide only a boolean includePinned field',
+        'Provide a boolean includePinned and a campaign confirmation',
         HttpStatus.BAD_REQUEST,
       );
     try {
@@ -189,13 +286,16 @@ export class AnalyzeController {
         currentUser.id,
         key,
         body.includePinned,
+        body.confirmation,
       );
       return {
         deletedCount: deleted.length,
         items: await this.userAnalyses.list(currentUser.id),
-        storage: await this.userAnalyses.storageStatus(currentUser.id),
+        storage: await this.storageResponse(currentUser.id, true, true),
       };
     } catch (error: unknown) {
+      if (error instanceof CampaignDeletionScopeChangedError)
+        throw deletionScopeConflict();
       if (error instanceof PinnedCampaignAnalysesError)
         throw new HttpException(
           {
@@ -209,6 +309,28 @@ export class AnalyzeController {
         'Could not delete campaign analyses',
         HttpStatus.SERVICE_UNAVAILABLE,
       );
+    }
+  }
+
+  private async storageResponse(
+    userId: string,
+    accountBound: boolean,
+    afterMutation: boolean,
+  ) {
+    try {
+      const status = await this.userAnalyses.storageStatus(
+        userId,
+        afterMutation,
+      );
+      if (accountBound) return status;
+      const legacy = { ...status };
+      delete legacy.userUsage;
+      return legacy;
+    } catch (error) {
+      // Do not turn a successful deletion into a failure when only its optional
+      // storage refresh failed. Legacy clients still expect numeric totals.
+      if (accountBound && afterMutation) return null;
+      throw error;
     }
   }
 

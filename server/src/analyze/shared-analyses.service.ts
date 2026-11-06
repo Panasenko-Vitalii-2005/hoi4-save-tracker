@@ -316,31 +316,41 @@ export class SharedAnalysesService {
     ownedHashes: () => Promise<readonly string[]>,
     remove: (hashes: readonly string[]) => Promise<T>,
   ): Promise<T> {
-    return this.enqueue(async () => {
+    return this.withRemovalRevocation(async (revoke) => {
       const hashes = [...new Set(await ownedHashes())];
-      const keys = new Set(
-        hashes.map((hash) => {
-          const key = normalizeAnalysisHash(hash);
-          if (!key) throw new TypeError('Invalid analysis hash');
-          return key;
-        }),
-      );
-      if (keys.size > 0) {
-        this.assertWritable();
-        const next = this.records.filter((record) => !keys.has(record.hash));
-        if (next.length !== this.records.length) {
-          try {
-            await this.persist(next);
-          } catch {
-            throw new SharedAnalysisStorageError(
-              'Could not revoke public links',
-            );
-          }
-          this.records = next;
-        }
-      }
+      await revoke(hashes);
       return remove(hashes);
     });
+  }
+
+  withRemovalRevocation<T>(
+    work: (revoke: (hashes: readonly string[]) => Promise<void>) => Promise<T>,
+  ): Promise<T> {
+    return this.enqueue(() =>
+      work(async (hashes) => {
+        const keys = new Set(
+          hashes.map((hash) => {
+            const key = normalizeAnalysisHash(hash);
+            if (!key) throw new TypeError('Invalid analysis hash');
+            return key;
+          }),
+        );
+        if (keys.size > 0) {
+          this.assertWritable();
+          const next = this.records.filter((record) => !keys.has(record.hash));
+          if (next.length !== this.records.length) {
+            try {
+              await this.persist(next);
+            } catch {
+              throw new SharedAnalysisStorageError(
+                'Could not revoke public links',
+              );
+            }
+            this.records = next;
+          }
+        }
+      }),
+    );
   }
 
   private assertWritable(): void {

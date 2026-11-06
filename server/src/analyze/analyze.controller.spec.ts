@@ -224,6 +224,16 @@ describe('AnalyzeController uploads', () => {
             list: () => recent.list(),
             storageStatus: () => recent.storageStatus(),
             deleteUnpinned: () => recent.deleteUnpinned(),
+            previewCampaignDeletion: async (
+              _userId: string,
+              campaignId: string,
+            ) => ({
+              ...(await recent.storageStatus()).campaigns.find(
+                (item) => item.campaignId === campaignId,
+              ),
+              confirmation: 'a'.repeat(64),
+              shareStatusReliable: true,
+            }),
             deleteCampaign: (
               _userId: string,
               campaignId: string,
@@ -963,10 +973,23 @@ describe('AnalyzeController uploads', () => {
       .expect(200);
     const route =
       '/api/analyze/storage/campaign/0731c3c7-035e-46b1-b07b-6c35b27e8dc2';
+    await request(app.getHttpServer())
+      .delete(route)
+      .send({ includePinned: true })
+      .expect(400);
+    const preview = await request(app.getHttpServer())
+      .get(`${route}/preview`)
+      .expect(200);
+    expect(preview.body).toMatchObject({
+      analysisCount: 1,
+      pinnedAnalysisCount: 1,
+      confirmation: 'a'.repeat(64),
+    });
+    const confirmation = 'a'.repeat(64);
 
     const blocked = await request(app.getHttpServer())
       .delete(route)
-      .send({ includePinned: false })
+      .send({ includePinned: false, confirmation })
       .expect(409);
     expect(blocked.body).toMatchObject({
       code: 'PINNED_ANALYSES_INCLUDED',
@@ -976,7 +999,7 @@ describe('AnalyzeController uploads', () => {
 
     const deleted = await request(app.getHttpServer())
       .delete(route)
-      .send({ includePinned: true })
+      .send({ includePinned: true, confirmation })
       .expect(200);
     expect(deleted.body).toMatchObject({ deletedCount: 1, items: [] });
     expect(cache['completed'].has(item.hash)).toBe(true);

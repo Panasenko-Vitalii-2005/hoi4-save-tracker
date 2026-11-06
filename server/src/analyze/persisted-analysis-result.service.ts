@@ -1,6 +1,11 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import {
+  constants,
+  createReadStream,
+  type BigIntStats,
+  type Stats,
+} from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -88,12 +93,34 @@ export interface PersistedResultStorageStatus {
   }>;
 }
 
+type ArtifactSize = number | 'missing' | 'unavailable';
+
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
 const DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
 // Bound corrupt gzip expansion too. Oversized successful results still reach POST callers.
 const MAX_JSON_BYTES = 512 * 1024 * 1024;
 const MAX_CONTEXT_PREFIX_BYTES = 64 * 1024;
+
+async function statIfPresent(path: string): Promise<BigIntStats | null> {
+  try {
+    return await lstat(path, { bigint: true });
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function sameArtifact(before: BigIntStats, after: BigIntStats): boolean {
+  return (
+    after.isFile() &&
+    before.dev === after.dev &&
+    before.ino === after.ino &&
+    before.size === after.size &&
+    before.mtimeNs === after.mtimeNs &&
+    before.ctimeNs === after.ctimeNs
+  );
+}
 
 export { normalizeAnalysisHash } from './analysis-hash';
 
@@ -256,6 +283,96 @@ export class PersistedAnalysisResultService {
 
   async getWithContext(hash: string): Promise<PersistedAnalysis | null> {
     return this.readPersisted(hash);
+  }
+
+  /** Direct observation for deletion revalidation. Never waits on a DB-backed queue. */
+  async historyArtifactStat(hash: string): Promise<Stats | null> {
+    const file = this.path(hash);
+    if (!(await this.checkDirectory())) return null;
+    try {
+      const entry = await lstat(file);
+      if (!entry.isFile() || entry.size > MAX_JSON_BYTES)
+        throw new InvalidResultArtifact();
+      return entry;
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  async readHistoryArtifact(hash: string): Promise<PersistedAnalysis> {
+    const artifact = await this.readArtifactState(this.key(hash), false);
+    if (artifact.status !== 'readable')
+      throw new Error('Could not verify stored analysis history');
+    return artifact.value;
+  }
+
+  /** Measure only the requested managed files, without reading or inflating results. */
+  async measureArtifacts(hashes: readonly string[]): Promise<{
+    maxBytes: number;
+    sizes: ReadonlyMap<string, ArtifactSize>;
+  }> {
+    const keys = [...new Set(hashes.map((hash) => this.key(hash)))];
+    const withStatus = (status: 'missing' | 'unavailable') => ({
+      maxBytes: this.maxBytes,
+      sizes: new Map(keys.map((key) => [key, status])),
+    });
+    if (keys.length === 0) return withStatus('missing');
+
+    await this.pending;
+    try {
+      const before = await statIfPresent(this.directory);
+      if (!before) return withStatus('missing');
+      if (!before.isDirectory()) return withStatus('unavailable');
+
+      const sizes = new Map<string, ArtifactSize>();
+      for (const key of keys)
+        sizes.set(key, await this.measureArtifact(this.path(key)));
+
+      const after = await lstat(this.directory, { bigint: true });
+      if (
+        !after.isDirectory() ||
+        before.dev !== after.dev ||
+        before.ino !== after.ino
+      )
+        return withStatus('unavailable');
+      return { maxBytes: this.maxBytes, sizes };
+    } catch {
+      return withStatus('unavailable');
+    }
+  }
+
+  private async measureArtifact(path: string): Promise<ArtifactSize> {
+    try {
+      const before = await statIfPresent(path);
+      if (!before) return 'missing';
+      if (
+        !before.isFile() ||
+        before.size < 0n ||
+        before.size > BigInt(Number.MAX_SAFE_INTEGER)
+      )
+        return 'unavailable';
+
+      // Open read-only to check actual permissions, but never read the payload.
+      const file = await open(
+        path,
+        constants.O_RDONLY |
+          (constants.O_NOFOLLOW ?? 0) |
+          (constants.O_NONBLOCK ?? 0),
+      );
+      try {
+        const opened = await file.stat({ bigint: true });
+        const after = await lstat(path, { bigint: true });
+        return sameArtifact(before, opened) && sameArtifact(opened, after)
+          ? Number(after.size)
+          : 'unavailable';
+      } finally {
+        await file.close();
+      }
+    } catch {
+      // Once observed, disappearance and I/O failures make the measurement uncertain.
+      return 'unavailable';
+    }
   }
 
   /** Read V2 comparison context from the small envelope prefix only. */

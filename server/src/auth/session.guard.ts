@@ -6,6 +6,7 @@ import {
   type ExecutionContext,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import type { Response } from 'express';
 import { requireLocalSavesEnabled } from '../saves/local-saves-access';
 import { readSessionCookie } from './auth.cookie';
 import { authHttpError } from './auth.http-error';
@@ -15,8 +16,11 @@ import { CsrfService } from './csrf.service';
 import {
   BATCH_ACCOUNT_BINDING,
   EXPECTED_BATCH_ACCOUNT_HEADER,
+  EXPECTED_STORAGE_ACCOUNT_HEADER,
   IS_PUBLIC_ROUTE,
   LOCAL_SAVE_ACCESS,
+  STORAGE_ACCOUNT_BINDING,
+  STORAGE_ACCOUNT_BOUND_HEADER,
 } from './route-access.decorator';
 
 @Injectable()
@@ -78,6 +82,25 @@ export class SessionGuard implements CanActivate {
           message: 'The batch request does not match the signed-in account.',
         });
       }
+    }
+    const storageBinding = this.reflector.getAllAndOverride<
+      'required' | 'optional'
+    >(STORAGE_ACCOUNT_BINDING, targets);
+    const storageAccount = request.get(EXPECTED_STORAGE_ACCOUNT_HEADER);
+    if (
+      storageBinding &&
+      (storageBinding === 'required' || storageAccount !== undefined)
+    ) {
+      if (!request.user || storageAccount !== request.user.id) {
+        throw new ForbiddenException({
+          code: 'STORAGE_ACCOUNT_MISMATCH',
+          message: 'The storage request does not match the signed-in account.',
+        });
+      }
+      context
+        .switchToHttp()
+        .getResponse<Response>()
+        .setHeader(STORAGE_ACCOUNT_BOUND_HEADER, '1');
     }
     return true;
   }

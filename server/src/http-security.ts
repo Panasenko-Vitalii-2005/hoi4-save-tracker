@@ -2,7 +2,11 @@ import type { INestApplication } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
 import { trustedProxyCidrs } from './security/alpha-security.config';
 import { AbuseProtectionService } from './security/abuse-protection.service';
-import { EXPECTED_BATCH_ACCOUNT_HEADER } from './auth/route-access.decorator';
+import {
+  EXPECTED_BATCH_ACCOUNT_HEADER,
+  EXPECTED_STORAGE_ACCOUNT_HEADER,
+  STORAGE_ACCOUNT_BOUND_HEADER,
+} from './auth/route-access.decorator';
 
 export const DEFAULT_FRONTEND_ORIGIN = 'http://localhost:5173';
 
@@ -45,11 +49,13 @@ export function configureHttpSecurity(app: INestApplication): void {
       'Content-Type',
       'X-CSRF-Token',
       EXPECTED_BATCH_ACCOUNT_HEADER,
+      EXPECTED_STORAGE_ACCOUNT_HEADER,
     ],
     exposedHeaders: [
       'X-Analysis-Hash',
       'X-Analysis-Persistence',
       'Retry-After',
+      STORAGE_ACCOUNT_BOUND_HEADER,
     ],
   });
   app.use((_request: Request, response: Response, next: NextFunction) => {

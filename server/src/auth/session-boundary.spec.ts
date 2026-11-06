@@ -15,7 +15,11 @@ import { AnalyzeController } from '../analyze/analyze.controller';
 import { BatchAnalysisController } from '../analyze/batch-analysis.controller';
 import { PersistedAnalysisResultService } from '../analyze/persisted-analysis-result.service';
 import { AnalysisComparisonService } from '../analyze/analysis-comparison.service';
-import { UserAnalysesService } from '../analyze/user-analyses.service';
+import {
+  CampaignDeletionScopeChangedError,
+  StorageUsageUnavailableError,
+  UserAnalysesService,
+} from '../analyze/user-analyses.service';
 import { SaveUploadInterceptor } from '../analyze/save-upload.interceptor';
 import { AnalysisResultCacheService } from '../hoi4/analysis-result-cache.service';
 import { AnalysisOwnershipService } from '../analyze/analysis-ownership.service';
@@ -34,6 +38,8 @@ import { CurrentUser } from './current-user.decorator';
 import { AuthUnavailableError, InvalidSessionError } from './auth.errors';
 import {
   EXPECTED_BATCH_ACCOUNT_HEADER,
+  EXPECTED_STORAGE_ACCOUNT_HEADER,
+  STORAGE_ACCOUNT_BOUND_HEADER,
   LocalSaveInput,
   LocalSaveRoute,
   Public,
@@ -51,6 +57,11 @@ const USER: SafeUserDto = {
 const SECOND_USER = { ...USER, id: '22222222-2222-4222-8222-222222222222' };
 const ownedHashes = jest.fn().mockResolvedValue(new Set());
 const available = jest.fn().mockResolvedValue(new Set());
+const storageStatus = jest.fn();
+const previewCampaignDeletion = jest.fn();
+const deleteCampaign = jest.fn();
+const previewUnpinnedDeletion = jest.fn();
+const deleteUnpinned = jest.fn();
 
 @Controller('security-test')
 class SecurityTestController {
@@ -122,7 +133,16 @@ describe('HTTP session security boundary', () => {
       providers: [
         { provide: AnalysisResultCacheService, useValue: {} },
         { provide: AnalysisComparisonService, useValue: {} },
-        { provide: UserAnalysesService, useValue: {} },
+        {
+          provide: UserAnalysesService,
+          useValue: {
+            storageStatus,
+            previewCampaignDeletion,
+            deleteCampaign,
+            previewUnpinnedDeletion,
+            deleteUnpinned,
+          },
+        },
         { provide: PersistedAnalysisResultService, useValue: { available } },
         {
           provide: DatabaseService,
@@ -231,6 +251,162 @@ describe('HTTP session security boundary', () => {
       .filter(Boolean)
       .join('; ');
   }
+
+  test('storage usage is requested only for the authenticated cookie principal', async () => {
+    const first = {
+      status: 'available',
+      logicalBytes: 100,
+      artifactCount: 1,
+      missingCount: 0,
+    };
+    const second = {
+      status: 'available',
+      logicalBytes: 0,
+      artifactCount: 0,
+      missingCount: 1,
+    };
+    storageStatus.mockImplementation((id: string) =>
+      Promise.resolve({
+        persistedResultBytes: id === USER.id ? 100 : 0,
+        userUsage: id === USER.id ? first : second,
+      }),
+    );
+    const get = () => request(app.getHttpServer()).get('/api/analyze/storage');
+    await get().set(EXPECTED_STORAGE_ACCOUNT_HEADER, USER.id).expect(401);
+    expect(storageStatus).not.toHaveBeenCalled();
+
+    await get()
+      .set('Cookie', authenticatedCookie())
+      .expect('Cache-Control', 'no-store')
+      .expect(200, { persistedResultBytes: 100 });
+    await get()
+      .query({ userId: USER.id })
+      .set('Cookie', `hoi4_session=${SECOND_TOKEN}`)
+      .set(EXPECTED_STORAGE_ACCOUNT_HEADER, USER.id)
+      .expect(403)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({ code: 'STORAGE_ACCOUNT_MISMATCH' });
+      });
+    expect(storageStatus.mock.calls).toEqual([[USER.id, false]]);
+    await get()
+      .set('Cookie', `hoi4_session=${SECOND_TOKEN}`)
+      .set(EXPECTED_STORAGE_ACCOUNT_HEADER, SECOND_USER.id)
+      .expect(STORAGE_ACCOUNT_BOUND_HEADER, '1')
+      .expect(200, { persistedResultBytes: 0, userUsage: second });
+
+    storageStatus.mockRejectedValueOnce(
+      new StorageUsageUnavailableError('private path and result hash'),
+    );
+    await get()
+      .set('Cookie', authenticatedCookie())
+      .expect(503)
+      .expect(({ body }) => {
+        expect(body).toEqual({
+          statusCode: 503,
+          message: 'Could not read local analysis storage',
+        });
+      });
+    storageStatus.mockRejectedValueOnce(
+      Object.assign(new Error('private I/O details'), { code: 'EIO' }),
+    );
+    await get()
+      .set('Cookie', authenticatedCookie())
+      .set(EXPECTED_STORAGE_ACCOUNT_HEADER, USER.id)
+      .expect(STORAGE_ACCOUNT_BOUND_HEADER, '1')
+      .expect(503)
+      .expect(({ body }) => {
+        expect(body).toEqual({
+          message: 'Could not read local analysis storage',
+          userUsage: { status: 'unavailable' },
+        });
+      });
+  });
+
+  test('requires the bound account for campaign preview and mutation and reports changed scope as conflict', async () => {
+    const campaign = '0731c3c7-035e-46b1-b07b-6c35b27e8dc2';
+    const route = `/api/analyze/storage/campaign/${campaign}`;
+    const confirmation = 'f'.repeat(64);
+    previewCampaignDeletion.mockResolvedValue({
+      campaignId: campaign,
+      confirmation,
+    });
+    await request(app.getHttpServer())
+      .get(`${route}/preview`)
+      .set('Cookie', authenticatedCookie())
+      .expect(403);
+    expect(previewCampaignDeletion).not.toHaveBeenCalled();
+    await request(app.getHttpServer())
+      .get(`${route}/preview`)
+      .set('Cookie', authenticatedCookie())
+      .set(EXPECTED_STORAGE_ACCOUNT_HEADER, USER.id)
+      .expect(STORAGE_ACCOUNT_BOUND_HEADER, '1')
+      .expect(200);
+    expect(previewCampaignDeletion).toHaveBeenCalledWith(USER.id, campaign);
+    const value = await csrf();
+    const remove = (id: string) =>
+      request(app.getHttpServer())
+        .delete(route)
+        .set('Cookie', authenticatedCookie(value.cookie))
+        .set('X-CSRF-Token', value.token)
+        .set(EXPECTED_STORAGE_ACCOUNT_HEADER, id)
+        .send({ includePinned: false, confirmation });
+    await remove(SECOND_USER.id).expect(403);
+    expect(deleteCampaign).not.toHaveBeenCalled();
+    deleteCampaign.mockRejectedValueOnce(
+      new CampaignDeletionScopeChangedError(),
+    );
+    await remove(USER.id)
+      .expect(STORAGE_ACCOUNT_BOUND_HEADER, '1')
+      .expect(409)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({ code: 'CAMPAIGN_DELETION_SCOPE_CHANGED' });
+      });
+    expect(deleteCampaign).toHaveBeenCalledWith(
+      USER.id,
+      campaign,
+      false,
+      confirmation,
+    );
+  });
+
+  test('account-bound unpinned cleanup requires an authorized preview and rejects changed confirmation', async () => {
+    const route = '/api/analyze/storage/unpinned';
+    const confirmation = 'e'.repeat(64);
+    previewUnpinnedDeletion.mockResolvedValue({
+      analysisCount: 1000,
+      confirmation,
+    });
+    await request(app.getHttpServer())
+      .get(`${route}/preview`)
+      .set('Cookie', authenticatedCookie())
+      .set(EXPECTED_STORAGE_ACCOUNT_HEADER, SECOND_USER.id)
+      .expect(403);
+    expect(previewUnpinnedDeletion).not.toHaveBeenCalled();
+    await request(app.getHttpServer())
+      .get(`${route}/preview`)
+      .set('Cookie', authenticatedCookie())
+      .set(EXPECTED_STORAGE_ACCOUNT_HEADER, USER.id)
+      .expect(STORAGE_ACCOUNT_BOUND_HEADER, '1')
+      .expect(200);
+    expect(previewUnpinnedDeletion).toHaveBeenCalledWith(USER.id);
+    const value = await csrf();
+    const remove = () =>
+      request(app.getHttpServer())
+        .delete(route)
+        .set('Cookie', authenticatedCookie(value.cookie))
+        .set(EXPECTED_STORAGE_ACCOUNT_HEADER, USER.id)
+        .set('X-CSRF-Token', value.token);
+    await remove().expect(400);
+    expect(deleteUnpinned).not.toHaveBeenCalled();
+    deleteUnpinned.mockRejectedValueOnce(
+      new CampaignDeletionScopeChangedError(),
+    );
+    await remove()
+      .send({ confirmation })
+      .expect(STORAGE_ACCOUNT_BOUND_HEADER, '1')
+      .expect(409);
+    expect(deleteUnpinned).toHaveBeenCalledWith(USER.id, confirmation);
+  });
 
   test('batch preflight and every upload reject a different cookie principal before work', async () => {
     const value = await csrf();
@@ -436,7 +612,7 @@ describe('HTTP session security boundary', () => {
     expect(response.headers['access-control-allow-origin']).toBe(ORIGIN);
     expect(response.headers['access-control-allow-credentials']).toBe('true');
     expect(response.headers['access-control-allow-headers']).toBe(
-      `Content-Type,X-CSRF-Token,${EXPECTED_BATCH_ACCOUNT_HEADER}`,
+      `Content-Type,X-CSRF-Token,${EXPECTED_BATCH_ACCOUNT_HEADER},${EXPECTED_STORAGE_ACCOUNT_HEADER}`,
     );
   });
 
