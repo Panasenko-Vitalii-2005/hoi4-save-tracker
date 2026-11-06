@@ -60,7 +60,11 @@ describe('HTTP security configuration', () => {
     expect(enableCors).toHaveBeenCalledWith({
       origin: allowedFrontendOrigin(),
       credentials: true,
-      allowedHeaders: ['Content-Type', 'X-CSRF-Token'],
+      allowedHeaders: [
+        'Content-Type',
+        'X-CSRF-Token',
+        'X-Expected-Batch-Account',
+      ],
       exposedHeaders: [
         'X-Analysis-Hash',
         'X-Analysis-Persistence',

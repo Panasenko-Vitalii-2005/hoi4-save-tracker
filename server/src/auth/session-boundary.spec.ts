@@ -7,9 +7,17 @@ import {
 } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
+import { of } from 'rxjs';
 import type { App } from 'supertest/types';
 import { SharedAnalysesController } from '../analyze/shared-analyses.controller';
 import { RecentAnalysesService } from '../analyze/recent-analyses.service';
+import { AnalyzeController } from '../analyze/analyze.controller';
+import { BatchAnalysisController } from '../analyze/batch-analysis.controller';
+import { PersistedAnalysisResultService } from '../analyze/persisted-analysis-result.service';
+import { AnalysisComparisonService } from '../analyze/analysis-comparison.service';
+import { UserAnalysesService } from '../analyze/user-analyses.service';
+import { SaveUploadInterceptor } from '../analyze/save-upload.interceptor';
+import { AnalysisResultCacheService } from '../hoi4/analysis-result-cache.service';
 import { AnalysisOwnershipService } from '../analyze/analysis-ownership.service';
 import { SharedAnalysesService } from '../analyze/shared-analyses.service';
 import { ProductEventsService } from '../telemetry/product-events.service';
@@ -25,6 +33,7 @@ import type { SafeUserDto } from './auth.types';
 import { CurrentUser } from './current-user.decorator';
 import { AuthUnavailableError, InvalidSessionError } from './auth.errors';
 import {
+  EXPECTED_BATCH_ACCOUNT_HEADER,
   LocalSaveInput,
   LocalSaveRoute,
   Public,
@@ -32,12 +41,16 @@ import {
 
 const ORIGIN = 'https://tracker.example.com';
 const SESSION_TOKEN = 'r'.repeat(43);
+const SECOND_TOKEN = 'b'.repeat(43);
 const SHARE_ID = 's'.repeat(22);
 const USER: SafeUserDto = {
   id: '11111111-1111-4111-8111-111111111111',
   email: 'user@example.com',
   createdAt: '2026-01-01T00:00:00.000Z',
 };
+const SECOND_USER = { ...USER, id: '22222222-2222-4222-8222-222222222222' };
+const ownedHashes = jest.fn().mockResolvedValue(new Set());
+const available = jest.fn().mockResolvedValue(new Set());
 
 @Controller('security-test')
 class SecurityTestController {
@@ -99,12 +112,18 @@ describe('HTTP session security boundary', () => {
       imports: [AuthModule],
       controllers: [
         SecurityTestController,
+        AnalyzeController,
+        BatchAnalysisController,
         HealthController,
         SharedAnalysesController,
         PrivacyController,
         ClientProductEventsController,
       ],
       providers: [
+        { provide: AnalysisResultCacheService, useValue: {} },
+        { provide: AnalysisComparisonService, useValue: {} },
+        { provide: UserAnalysesService, useValue: {} },
+        { provide: PersistedAnalysisResultService, useValue: { available } },
         {
           provide: DatabaseService,
           useValue: database,
@@ -125,7 +144,10 @@ describe('HTTP session security boundary', () => {
         },
         {
           provide: AnalysisOwnershipService,
-          useValue: { hasOwnership: jest.fn().mockResolvedValue(true) },
+          useValue: {
+            hasOwnership: jest.fn().mockResolvedValue(true),
+            ownedHashes,
+          },
         },
         {
           provide: ProductEventsService,
@@ -149,6 +171,7 @@ describe('HTTP session security boundary', () => {
     database.health.mockResolvedValue('ok');
     auth.authenticateSession.mockImplementation((token: string) => {
       if (token === SESSION_TOKEN) return Promise.resolve(USER);
+      if (token === SECOND_TOKEN) return Promise.resolve(SECOND_USER);
       return Promise.reject(new InvalidSessionError());
     });
     const result = {
@@ -208,6 +231,50 @@ describe('HTTP session security boundary', () => {
       .filter(Boolean)
       .join('; ');
   }
+
+  test('batch preflight and every upload reject a different cookie principal before work', async () => {
+    const value = await csrf();
+    const preflight = (token: string) =>
+      request(app.getHttpServer())
+        .post('/api/analyze/batch/preflight')
+        .set('Cookie', `${value.cookie}; hoi4_session=${token}`)
+        .set('X-CSRF-Token', value.token)
+        .set(EXPECTED_BATCH_ACCOUNT_HEADER, USER.id)
+        .send({ hashes: ['a'.repeat(64)] });
+    await preflight(SESSION_TOKEN).expect(201, { knownHashes: [] });
+    await preflight(SECOND_TOKEN)
+      .expect(403)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({ code: 'BATCH_ACCOUNT_MISMATCH' });
+      });
+    expect(ownedHashes).toHaveBeenCalledTimes(1);
+    expect(ownedHashes).toHaveBeenCalledWith(USER.id, ['a'.repeat(64)]);
+    expect(available).toHaveBeenCalledTimes(1);
+
+    const intercept = jest
+      .spyOn(SaveUploadInterceptor.prototype, 'intercept')
+      .mockReturnValue(of({ accepted: true }));
+    try {
+      const upload = (token: string, expected?: string) => {
+        const pending = request(app.getHttpServer())
+          .post('/api/analyze?response=batch')
+          .set('Cookie', `${value.cookie}; hoi4_session=${token}`)
+          .set('X-CSRF-Token', value.token)
+          .attach('file', Buffer.from('bad fixture'), 'fixture.hoi4');
+        return expected
+          ? pending.set(EXPECTED_BATCH_ACCOUNT_HEADER, expected)
+          : pending;
+      };
+      await upload(SESSION_TOKEN, USER.id).expect(201, { accepted: true });
+      expect(intercept).toHaveBeenCalledTimes(1);
+      intercept.mockClear();
+      await upload(SECOND_TOKEN, USER.id).expect(403);
+      await upload(SESSION_TOKEN).expect(403);
+      expect(intercept).not.toHaveBeenCalled();
+    } finally {
+      intercept.mockRestore();
+    }
+  });
 
   test('application routes are private by default and expose only a safe principal', async () => {
     await request(app.getHttpServer())
@@ -361,12 +428,15 @@ describe('HTTP session security boundary', () => {
       .options('/security-test/public-write')
       .set('Origin', ORIGIN)
       .set('Access-Control-Request-Method', 'POST')
-      .set('Access-Control-Request-Headers', 'Content-Type,X-CSRF-Token')
+      .set(
+        'Access-Control-Request-Headers',
+        `Content-Type,X-CSRF-Token,${EXPECTED_BATCH_ACCOUNT_HEADER}`,
+      )
       .expect(204);
     expect(response.headers['access-control-allow-origin']).toBe(ORIGIN);
     expect(response.headers['access-control-allow-credentials']).toBe('true');
     expect(response.headers['access-control-allow-headers']).toBe(
-      'Content-Type,X-CSRF-Token',
+      `Content-Type,X-CSRF-Token,${EXPECTED_BATCH_ACCOUNT_HEADER}`,
     );
   });
 

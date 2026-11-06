@@ -1,4 +1,5 @@
 import {
+  ForbiddenException,
   Injectable,
   UnauthorizedException,
   type CanActivate,
@@ -11,7 +12,12 @@ import { authHttpError } from './auth.http-error';
 import { AuthService } from './auth.service';
 import type { AuthenticatedRequest } from './current-user.decorator';
 import { CsrfService } from './csrf.service';
-import { IS_PUBLIC_ROUTE, LOCAL_SAVE_ACCESS } from './route-access.decorator';
+import {
+  BATCH_ACCOUNT_BINDING,
+  EXPECTED_BATCH_ACCOUNT_HEADER,
+  IS_PUBLIC_ROUTE,
+  LOCAL_SAVE_ACCESS,
+} from './route-access.decorator';
 
 @Injectable()
 export class SessionGuard implements CanActivate {
@@ -55,6 +61,23 @@ export class SessionGuard implements CanActivate {
 
     if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
       this.csrf.validate(request);
+    }
+    const binding = this.reflector.getAllAndOverride<
+      'always' | 'batch-response'
+    >(BATCH_ACCOUNT_BINDING, targets);
+    if (
+      binding === 'always' ||
+      (binding === 'batch-response' && request.query?.response === 'batch')
+    ) {
+      if (
+        !request.user ||
+        request.get(EXPECTED_BATCH_ACCOUNT_HEADER) !== request.user.id
+      ) {
+        throw new ForbiddenException({
+          code: 'BATCH_ACCOUNT_MISMATCH',
+          message: 'The batch request does not match the signed-in account.',
+        });
+      }
     }
     return true;
   }

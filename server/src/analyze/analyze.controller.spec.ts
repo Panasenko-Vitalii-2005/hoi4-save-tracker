@@ -614,6 +614,67 @@ describe('AnalyzeController uploads', () => {
     expect(await results.exists(hash)).toBe(true);
   });
 
+  test('strict initial preflight on a fresh server rejects an owned malformed artifact', async () => {
+    const save = navalSave('Readable preflight fixture');
+    const file = join(localSaveRoot, 'preflight-fixture.hoi4');
+    writeFileSync(file, save);
+    const readable = createHash('sha256').update(save).digest('hex');
+    const corrupt = 'a'.repeat(64);
+    const missing = 'f'.repeat(64);
+    expect(await results.save(readable, analyzeSave(file))).toBe(true);
+    writeFileSync(
+      join(localSaveRoot, 'results', `${corrupt}.json.gz`),
+      'not gzip',
+    );
+    const before = analysis.created;
+    const ownedHashes = jest
+      .fn()
+      .mockResolvedValue(new Set([corrupt, readable]));
+    const restarted = await Test.createTestingModule({
+      controllers: [BatchAnalysisController],
+      providers: [
+        PersistedAnalysisResultService,
+        { provide: AnalysisOwnershipService, useValue: { ownedHashes } },
+      ],
+    }).compile();
+    const fresh = restarted.createNestApplication<INestApplication<App>>();
+    fresh.use(
+      (
+        req: Request & { user?: SafeUserDto },
+        _res: Response,
+        next: NextFunction,
+      ) => {
+        req.user = FIRST_USER;
+        next();
+      },
+    );
+    try {
+      await fresh.init();
+      await request(fresh.getHttpServer())
+        .post('/api/analyze/batch/preflight')
+        .send({ hashes: [corrupt, readable, missing] })
+        .expect(201, { knownHashes: [corrupt, readable] });
+      await request(fresh.getHttpServer())
+        .post('/api/analyze/batch/preflight')
+        .send({ hashes: [corrupt, readable, missing], verifyResults: true })
+        .expect(201, {
+          results: [
+            { hash: corrupt, status: 'invalid' },
+            { hash: readable, status: 'readable' },
+            { hash: missing, status: 'missing' },
+          ],
+        });
+    } finally {
+      await fresh.close();
+    }
+    expect(ownedHashes).toHaveBeenCalledWith(FIRST_USER.id, [
+      corrupt,
+      readable,
+      missing,
+    ]);
+    expect(analysis.created).toBe(before);
+  });
+
   test('persists each batch success immediately and lets Trends group mixed campaigns', async () => {
     const secondCampaign = '1731c3c7-035e-46b1-b07b-6c35b27e8dc2';
     await request(app.getHttpServer())

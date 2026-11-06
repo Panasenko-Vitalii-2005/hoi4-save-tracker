@@ -195,6 +195,7 @@ describe('PersistedAnalysisResultService', () => {
             ? await compress('{bad JSON')
             : (await files.readFile(path())).subarray(0, 20);
       await files.writeFile(path(), bytes);
+      expect(await service.verifyArtifact(hash('a'))).toBe('invalid');
       expect(await service.get(hash('a'))).toBeNull();
       expect(warn).toHaveBeenCalledTimes(1);
       expect(await service.save(hash('a'), result)).toBe(true);
@@ -206,8 +207,21 @@ describe('PersistedAnalysisResultService', () => {
     expect(await service.get(hash('a'))).toBeNull();
     expect(await service.exists(hash('a'))).toBe(false);
     await files.mkdir(storage);
+    expect(await service.verifyArtifact(hash('a'))).toBe('missing');
     expect(await service.get(hash('a'))).toBeNull();
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  test('an unreadable artifact is uncertain until the same bytes can be revalidated', async () => {
+    await service.save(hash('a'), result);
+    jest
+      .spyOn(files, 'readFile')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('read denied'), { code: 'EACCES' }),
+      );
+    expect(await service.verifyArtifact(hash('a'))).toBe('uncertain');
+    expect(await service.available([hash('a')])).toEqual(new Set([hash('a')]));
+    expect(await service.verifyArtifact(hash('a'))).toBe('readable');
   });
 
   test('normalizes uppercase hashes to one validated filename', async () => {

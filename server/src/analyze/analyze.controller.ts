@@ -33,7 +33,10 @@ import type { AnalysisComparisonDto } from './analysis-comparison.types';
 import { SaveUploadInterceptor } from './save-upload.interceptor';
 import { validateSaveFileFormat } from '../hoi4/save-container';
 import { SaveInputError } from '../hoi4/save-input.error';
-import { LocalSaveInput } from '../auth/route-access.decorator';
+import {
+  BindBatchAccount,
+  LocalSaveInput,
+} from '../auth/route-access.decorator';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { SafeUserDto } from '../auth/auth.types';
 import { AnalysisOwnershipService } from './analysis-ownership.service';
@@ -316,6 +319,7 @@ export class AnalyzeController {
 
   @Post()
   @LocalSaveInput()
+  @BindBatchAccount('batch-response')
   @UseInterceptors(SaveUploadInterceptor)
   async analyze(
     @CurrentUser() currentUser: SafeUserDto,

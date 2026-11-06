@@ -3,6 +3,8 @@ import {
   useImperativeHandle,
   useMemo,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -13,11 +15,17 @@ import {
 import {
   apiAnalyzeUpload,
   apiFetch,
+  EXPECTED_BATCH_ACCOUNT_HEADER,
   type SaveUploadProgress as UploadMeasurement,
 } from "@/lib/api-client";
 import { SaveUploadProgress } from "./SaveUploadProgress";
 import { rateLimitMessage } from "@/lib/rate-limit";
 import { useAppTranslation } from "@/i18n";
+import {
+  BATCH_SESSION_TTL_MS,
+  readBatchSession,
+  writeBatchSession,
+} from "@/lib/batch-session";
 import {
   filterSnapshotFolderFiles,
   formatFileSize,
@@ -38,11 +46,13 @@ type BatchStatus =
   | "failed"
   | "invalid"
   | "duplicate"
+  | "missing"
   | "cancelled";
 
 interface BatchItem {
   id: number;
-  file: File;
+  file: File | null;
+  name: string;
   hash: string | null;
   status: BatchStatus;
   error: string | null;
@@ -55,7 +65,33 @@ interface BatchAcknowledgement {
   campaignId: string | null;
 }
 
+function checkpointItems(items: BatchItem[]) {
+  return items.filter((item): item is BatchItem & { hash: string } =>
+    !!item.hash && item.status !== "invalid" && item.status !== "duplicate",
+  );
+}
+
+function hasConfirmedResult(item: BatchItem) {
+  return item.status === "already_analyzed" || item.status === "completed";
+}
+
 const PREFLIGHT_CHUNK_SIZE = 200;
+type ResultStatus = "readable" | "missing" | "invalid" | "uncertain";
+
+function readVerifiedResults(value: unknown, hashes: readonly string[]) {
+  if (!value || typeof value !== "object" || !("results" in value) ||
+      !Array.isArray(value.results) || value.results.length !== hashes.length) return null;
+  const requested = new Set(hashes);
+  const results = new Map<string, ResultStatus>();
+  for (const entry of value.results as unknown[]) {
+    if (!entry || typeof entry !== "object" || !("hash" in entry) || !("status" in entry) ||
+        typeof entry.hash !== "string" || !requested.delete(entry.hash) ||
+        (entry.status !== "readable" && entry.status !== "missing" &&
+          entry.status !== "invalid" && entry.status !== "uncertain")) return null;
+    results.set(entry.hash, entry.status);
+  }
+  return results;
+}
 export const SNAPSHOTTER_GUI_DOWNLOAD_URL =
   "https://github.com/Panasenko-Vitalii-2005/hoi4-save-tracker/releases/latest/download/Snapshotter.Gui.exe";
 export const SNAPSHOTTER_DOWNLOAD_PATH = "/downloads/hoi4-save-snapshotter.ps1";
@@ -70,6 +106,7 @@ const STATUS_COPY = {
   failed: { symbol: "!", labelKey: "batch.statuses.failed" },
   invalid: { symbol: "!", labelKey: "batch.statuses.invalid" },
   duplicate: { symbol: "↷", labelKey: "batch.statuses.duplicate" },
+  missing: { symbol: "○", labelKey: "batch.resume.missing" },
   cancelled: { symbol: "–", labelKey: "batch.statuses.cancelled" },
 };
 
@@ -105,6 +142,7 @@ export interface BatchAnalysisPanelHandle {
 export const BatchAnalysisPanel = forwardRef<
   BatchAnalysisPanelHandle,
   {
+    accountId?: string;
     disabled?: boolean;
     onRunningChange?: (running: boolean) => void;
     onHistoryChanged?: () => void;
@@ -112,6 +150,7 @@ export const BatchAnalysisPanel = forwardRef<
   }
 >(function BatchAnalysisPanel(
   {
+    accountId,
     disabled = false,
     onRunningChange,
     onHistoryChanged,
@@ -122,22 +161,34 @@ export const BatchAnalysisPanel = forwardRef<
   const { t, i18n } = useAppTranslation();
   const preflightUnavailable = t("analysis.errors.unavailable");
   const inputRef = useRef<HTMLInputElement>(null);
+  const importButtonRef = useRef<HTMLButtonElement>(null);
+  const discardedButton = useRef<HTMLButtonElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
-  const itemsRef = useRef<BatchItem[]>([]);
+  const [checkpoint, setCheckpoint] = useState(() => readBatchSession(accountId));
+  const expiresAt = useRef(checkpoint.session?.expiresAt ?? null);
+  const [recovering, setRecovering] = useState(checkpoint.session !== null);
+  const [unmatched, setUnmatched] = useState(0);
+  const [items, setItems] = useState<BatchItem[]>(() =>
+    checkpoint.session?.items.map(({ hash, name }, id) => ({
+      id, hash, name, file: null, status: "missing", error: null, gameDate: null,
+    })) ?? [],
+  );
+  const itemsRef = useRef(items);
   const generationRef = useRef(0);
   const cancelRef = useRef(false);
   const mounted = useRef(true);
   const runningRef = useRef(false);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
   const runningCallback = useRef(onRunningChange);
   runningCallback.current = onRunningChange;
   const activeRequest = useRef<AbortController | null>(null);
   const [uploadProgress, setUploadProgress] =
     useState<UploadMeasurement | null>(null);
-  const nextId = useRef(0);
-  const [items, setItems] = useState<BatchItem[]>([]);
+  const nextId = useRef(items.length);
   const [phase, setPhase] = useState<
     "idle" | "identifying" | "review" | "running" | "complete"
-  >("idle");
+  >(checkpoint.session ? "review" : "idle");
   const [identifyProgress, setIdentifyProgress] = useState({
     done: 0,
     total: 0,
@@ -169,11 +220,85 @@ export const BatchAnalysisPanel = forwardRef<
     update: BatchItem[] | ((current: BatchItem[]) => BatchItem[]),
   ) => {
     if (!mounted.current) return;
-    setItems((current) => {
-      const next = typeof update === "function" ? update(current) : update;
-      itemsRef.current = next;
-      return next;
-    });
+    const next = typeof update === "function" ? update(itemsRef.current) : update;
+    itemsRef.current = next;
+    setItems(next);
+  };
+
+  const forgetCheckpoint = () => {
+    if (accountId && !writeBatchSession(accountId, null)) {
+      setCheckpoint((current) => ({ ...current, issue: "unavailable" }));
+      return false;
+    }
+    expiresAt.current = null;
+    setCheckpoint({ session: null, issue: null });
+    return true;
+  };
+
+  const saveProgress = () => {
+    if (!accountId || expiresAt.current === null) return;
+    const tracked = checkpointItems(itemsRef.current).map((item) => ({
+      hash: item.hash, name: item.name, confirmed: hasConfirmedResult(item),
+    }));
+    if (!tracked.length) return;
+    const session = { expiresAt: expiresAt.current, items: tracked };
+    if (writeBatchSession(accountId, session)) setCheckpoint({ session, issue: null });
+    else setCheckpoint((current) => ({ ...current, issue: "unavailable" }));
+  };
+
+  const isCurrent = (generation: number) => mounted.current && generation === generationRef.current;
+  const invalidate = () => {
+    const generation = ++generationRef.current;
+    activeRequest.current?.abort();
+    activeRequest.current = null;
+    return generation;
+  };
+
+  const resetQueue = () => {
+    invalidate();
+    if (runningRef.current) {
+      runningRef.current = false;
+      onRunningChange?.(false);
+    }
+    updateItems([]);
+    setRecovering(false);
+    setUnmatched(0);
+    setFilter("all");
+    setPhase("idle");
+    setPreflightError("");
+    setUploadProgress(null);
+    setFolderSelectionMade(false);
+    setSnapshotFiles([]);
+  };
+
+  const checkExpiration = () => {
+    if (expiresAt.current === null || Date.now() < expiresAt.current) return true;
+    expiresAt.current = null;
+    setCheckpoint({ session: null, issue: "expired" });
+    resetQueue();
+    return false;
+  };
+
+  const expireCheckpoint = useEffectEvent(() => { checkExpiration(); });
+  const deadline = checkpoint.session?.expiresAt;
+  useEffect(() => {
+    if (deadline === undefined) return;
+    const timer = window.setTimeout(() => expireCheckpoint(), Math.max(0, deadline - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [deadline]);
+
+  useLayoutEffect(() => {
+    const button = discardedButton.current;
+    discardedButton.current = null;
+    if (button && (document.activeElement === button || document.activeElement === document.body))
+      importButtonRef.current?.focus();
+  });
+
+  const beginCheck = () => {
+    const generation = invalidate();
+    setPreflightError("");
+    setPhase("identifying");
+    return generation;
   };
 
   const counts = useMemo(() => {
@@ -188,6 +313,7 @@ export const BatchAnalysisPanel = forwardRef<
       failed: count("failed"),
       invalid: count("invalid"),
       duplicates: count("duplicate"),
+      missing: count("missing"),
       cancelled: count("cancelled"),
     };
   }, [items]);
@@ -255,65 +381,112 @@ export const BatchAnalysisPanel = forwardRef<
     ].includes(item.status),
   ).length;
 
-  const runPreflight = async (
-    candidateItems: BatchItem[],
-    generation: number,
-  ) => {
-    const hashes = candidateItems
-      .filter((item) => item.status === "identifying" && item.hash)
-      .map((item) => item.hash!);
-    const known = new Set<string>();
-    for (let index = 0; index < hashes.length; index += PREFLIGHT_CHUNK_SIZE) {
-      const chunk = hashes.slice(index, index + PREFLIGHT_CHUNK_SIZE);
-      let response: Response;
-      try {
-        response = await apiFetch("/api/analyze/batch/preflight", {
+  const reconcileResults = async (generation: number, hashes: string[], notifyKnown = false) => {
+    if (!isCurrent(generation) || !checkExpiration()) return null;
+    const results = new Map<string, ResultStatus>();
+    if (!hashes.length) return results;
+    setIdentifyProgress({ done: 0, total: 0 });
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const current = () => isCurrent(generation) && !controller.signal.aborted && checkExpiration();
+    let errorMessage = analyzerUnavailableMessage();
+    try {
+      for (let index = 0; index < hashes.length; index += PREFLIGHT_CHUNK_SIZE) {
+        const chunk = hashes.slice(index, index + PREFLIGHT_CHUNK_SIZE);
+        const headers = new Headers({ "Content-Type": "application/json" });
+        if (accountId) headers.set(EXPECTED_BATCH_ACCOUNT_HEADER, accountId);
+        const response = await apiFetch("/api/analyze/batch/preflight", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ hashes: chunk }),
+          headers,
+          body: JSON.stringify({ hashes: chunk, verifyResults: true }),
+          signal: controller.signal,
         });
-      } catch {
-        throw new Error(analyzerUnavailableMessage());
+        if (!current()) return null;
+        errorMessage = response.status === 429 ? rateLimitMessage(response) : preflightUnavailable;
+        if (!response.ok) throw new Error(errorMessage);
+        const value: unknown = await response.json();
+        if (!current()) return null;
+        const verified = readVerifiedResults(value, chunk);
+        if (!verified) throw new Error(errorMessage);
+        for (const [hash, status] of verified) {
+          if (status === "uncertain") {
+            errorMessage = t("batch.resume.uncertainResult");
+            throw new Error(errorMessage);
+          }
+          results.set(hash, status);
+        }
+        errorMessage = analyzerUnavailableMessage();
       }
-      if (response.status === 429) throw new Error(rateLimitMessage(response));
-      if (!response.ok) throw new Error(preflightUnavailable);
-      const value: unknown = await response.json();
-      if (
-        !value ||
-        typeof value !== "object" ||
-        !Array.isArray((value as Record<string, unknown>).knownHashes)
-      )
-        throw new Error(preflightUnavailable);
-      for (const hash of (value as { knownHashes: unknown[] }).knownHashes) {
-        if (typeof hash === "string" && chunk.includes(hash)) known.add(hash);
-      }
+      updateItems((currentItems) => currentItems.map((item) => {
+        const result = item.hash ? results.get(item.hash) : undefined;
+        if (!result || item.status === "duplicate" || item.status === "invalid") return item;
+        if (result === "readable") {
+          return { ...item, status: item.status === "completed" ? "completed" : "already_analyzed", error: null };
+        }
+        const error = result === "invalid"
+          ? t("batch.resume.invalidResult")
+          : hasConfirmedResult(item) ? t("history.savedUnavailable") : null;
+        return {
+          ...item,
+          status: item.file ? "queued" : "missing",
+          error,
+          gameDate: null,
+        };
+      }));
+      saveProgress();
+      if (notifyKnown && [...results.values()].includes("readable")) onHistoryChanged?.();
+      return results;
+    } catch {
+      if (current()) setPreflightError(errorMessage);
+      return null;
+    } finally {
+      if (activeRequest.current === controller) activeRequest.current = null;
     }
-    if (generation !== generationRef.current) return;
-    updateItems((currentItems) =>
-      currentItems.map((item) =>
-        item.status !== "identifying" || !item.hash
-          ? item
-          : {
-              ...item,
-              status: known.has(item.hash) ? "already_analyzed" : "queued",
-            },
-      ),
+  };
+
+  const finalizeCheckpoint = async (generation: number, evidence?: ReadonlyMap<string, ResultStatus>) => {
+    if (!isCurrent(generation) || !checkExpiration()) return false;
+    const tracked = checkpointItems(itemsRef.current);
+    if (!accountId || expiresAt.current === null || !tracked.length || !tracked.every(hasConfirmedResult)) return true;
+
+    const hashes = tracked.map(({ hash }) => hash);
+    const allReadable = (results: ReadonlyMap<string, ResultStatus>) =>
+      hashes.every((hash) => results.get(hash) === "readable");
+    // Reuse a strict response only when this pass covered the entire checkpoint.
+    if (!evidence || !allReadable(evidence)) {
+      setPhase("identifying");
+      const refreshed = await reconcileResults(generation, hashes);
+      if (!refreshed || !allReadable(refreshed)) return false;
+    }
+    if (!isCurrent(generation) || !checkExpiration()) return false;
+    if (forgetCheckpoint()) setRecovering(false);
+    return true;
+  };
+
+  const reviewPreflight = async (generation: number, notifyKnown = false) => {
+    const hashes = itemsRef.current.flatMap(({ status, hash }) =>
+      status === "identifying" && hash ? [hash] : [],
     );
+    const results = await reconcileResults(generation, hashes, notifyKnown);
+    const ready = results !== null && await finalizeCheckpoint(generation, results);
+    if (!isCurrent(generation)) return false;
     setPhase("review");
+    return ready;
   };
 
   const prepare = async (files: File[]) => {
-    if (phase === "running" || disabled) return;
+    if (runningRef.current || disabled || !checkExpiration()) return;
     setFolderSelectionMade(false);
-    const generation = ++generationRef.current;
+    setSnapshotFiles([]);
+    const generation = beginCheck();
     cancelRef.current = false;
-    setPreflightError("");
+    setUnmatched(0);
     setFilter("all");
-    setPhase("identifying");
     setIdentifyProgress({ done: 0, total: files.length });
     const prepared: BatchItem[] = files.map((file) => ({
       id: nextId.current++,
       file,
+      name: file.name,
       hash: null,
       status:
         !file.name.toLowerCase().endsWith(".hoi4") || file.size === 0
@@ -326,69 +499,74 @@ export const BatchAnalysisPanel = forwardRef<
           : null,
       gameDate: null,
     }));
-    updateItems(prepared);
+    if (!recovering) {
+      expiresAt.current = null;
+      forgetCheckpoint();
+      updateItems([...prepared]);
+    }
 
     const seen = new Set<string>();
     for (let index = 0; index < prepared.length; index++) {
       const item = prepared[index];
-      if (generation !== generationRef.current) return;
-      if (item.status === "identifying") {
+      if (!isCurrent(generation)) return;
+      if (item.status === "identifying" && item.file) {
         try {
           const hash = await hashSaveFile(item.file);
-          item.hash = hash;
-          if (seen.has(hash)) item.status = "duplicate";
-          else seen.add(hash);
+          if (!isCurrent(generation) || !checkExpiration()) return;
+          prepared[index] = { ...item, hash, status: seen.has(hash) ? "duplicate" : "identifying" };
+          seen.add(hash);
         } catch {
-          item.status = "invalid";
-          item.error = t("analysis.errors.fileRead");
+          if (!isCurrent(generation) || !checkExpiration()) return;
+          prepared[index] = { ...item, status: "invalid", error: t("analysis.errors.fileRead") };
         }
       }
       setIdentifyProgress({ done: index + 1, total: prepared.length });
-      updateItems([...prepared]);
+      if (!recovering) updateItems([...prepared]);
     }
 
-    try {
-      await runPreflight(prepared, generation);
-    } catch (error: unknown) {
-      if (generation !== generationRef.current) return;
-      setPreflightError(
-        error instanceof Error && error.message === analyzerUnavailableMessage()
-          ? error.message
-          : preflightUnavailable,
-      );
-      setPhase("review");
+    if (recovering) {
+      const expected = new Set(itemsRef.current.map(({ hash }) => hash));
+      const matches = new Map<string, File>();
+      let unmatchedFiles = 0;
+      for (const { hash, file } of prepared) {
+        if (hash && file && expected.has(hash)) matches.set(hash, file);
+        else unmatchedFiles++;
+      }
+      setUnmatched(unmatchedFiles);
+      updateItems((current) => current.map((item) => {
+        const file = item.hash ? matches.get(item.hash) : undefined;
+        if (file) return { ...item, file, name: file.name, status: "identifying", error: null, gameDate: null };
+        if (item.status === "already_analyzed" || item.status === "completed")
+          return { ...item, file: null };
+        return { ...item, file: null, status: "missing", error: null, gameDate: null };
+      }));
+    } else {
+      expiresAt.current = Date.now() + BATCH_SESSION_TTL_MS;
+      saveProgress();
     }
+    await reviewPreflight(generation, recovering);
   };
 
-  const retryPreflight = async () => {
-    const generation = generationRef.current;
-    setPreflightError("");
-    setPhase("identifying");
-    try {
-      await runPreflight(itemsRef.current, generation);
-    } catch (error: unknown) {
-      setPreflightError(
-        error instanceof Error && error.message === analyzerUnavailableMessage()
-          ? error.message
-          : preflightUnavailable,
-      );
-      setPhase("review");
-    }
+  const retryPreflight = () => {
+    if (disabled || runningRef.current || !checkExpiration()) return;
+    void reviewPreflight(beginCheck(), true);
   };
 
   const processIds = async (ids: number[]) => {
-    if (runningRef.current || !mounted.current) return;
+    if (!ids.length || runningRef.current || !mounted.current || disabledRef.current || !checkExpiration()) return;
+    const generation = generationRef.current;
     runningRef.current = true;
     cancelRef.current = false;
     setUploadProgress(null);
     setPhase("running");
     onRunningChange?.(true);
     let completedThisRun = 0;
+    let finished = false;
     try {
       for (const id of ids) {
-        if (cancelRef.current) break;
+        if (cancelRef.current || !isCurrent(generation) || !checkExpiration()) break;
         const item = itemsRef.current.find((entry) => entry.id === id);
-        if (!item || !item.hash) continue;
+        if (!item?.file || !item.hash || item.status !== "queued") continue;
         updateItems((currentItems) =>
           currentItems.map((entry) =>
             entry.id === id
@@ -399,16 +577,21 @@ export const BatchAnalysisPanel = forwardRef<
         let failureMessage = analyzerUnavailableMessage();
         const controller = new AbortController();
         activeRequest.current = controller;
+        const current = () => isCurrent(generation) && !controller.signal.aborted &&
+          activeRequest.current === controller && checkExpiration();
         setUploadProgress(null);
         try {
           const formData = new FormData();
           formData.append("file", item.file);
           const response = await apiAnalyzeUpload(formData, {
             batch: true,
+            expectedAccountId: accountId,
             signal: controller.signal,
+            beforeSend: () => {
+              if (!current()) throw new DOMException("Batch is no longer active", "AbortError");
+            },
             onUploading: () => {
-              if (!mounted.current || activeRequest.current !== controller)
-                return;
+              if (!current()) return;
               updateItems((entries) =>
                 entries.map((entry) =>
                   entry.id === id ? { ...entry, status: "uploading" } : entry,
@@ -416,12 +599,10 @@ export const BatchAnalysisPanel = forwardRef<
               );
             },
             onProgress: (progress) => {
-              if (mounted.current && activeRequest.current === controller)
-                setUploadProgress(progress);
+              if (current()) setUploadProgress(progress);
             },
             onUploaded: () => {
-              if (!mounted.current || activeRequest.current !== controller)
-                return;
+              if (!current()) return;
               setUploadProgress(null);
               updateItems((currentItems) =>
                 currentItems.map((entry) =>
@@ -430,14 +611,16 @@ export const BatchAnalysisPanel = forwardRef<
               );
             },
           });
-          if (!mounted.current) break;
+          if (!current()) break;
           if (!response.ok) {
             const safe = await analysisError(response);
+            if (!current()) break;
             failureMessage = safe.msg;
             throw new Error(safe.msg);
           }
           failureMessage = t("analysis.responseUnreadable");
           const acknowledgement: unknown = await response.json();
+          if (!current()) break;
           if (!validAcknowledgement(acknowledgement, item.hash)) {
             throw new Error(failureMessage);
           }
@@ -453,8 +636,9 @@ export const BatchAnalysisPanel = forwardRef<
                 : entry,
             ),
           );
+          saveProgress();
         } catch (error) {
-          if (!mounted.current) break;
+          if (!current()) break;
           if (error instanceof DOMException && error.name === "AbortError")
             failureMessage = t("analysis.uploadProgress.cancelled");
           updateItems((currentItems) =>
@@ -469,15 +653,15 @@ export const BatchAnalysisPanel = forwardRef<
             ),
           );
         } finally {
+          if (current()) setUploadProgress(null);
           if (activeRequest.current === controller)
             activeRequest.current = null;
-          if (mounted.current) setUploadProgress(null);
         }
         // Yield between files. The backend remains the authoritative admission
         // boundary, while this prevents a browser batch from flooding requests.
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
-      if (cancelRef.current) {
+      if (isCurrent(generation) && cancelRef.current) {
         updateItems((currentItems) =>
           currentItems.map((entry) =>
             entry.status === "queued"
@@ -486,10 +670,11 @@ export const BatchAnalysisPanel = forwardRef<
           ),
         );
       }
+      finished = await finalizeCheckpoint(generation);
     } finally {
-      runningRef.current = false;
-      if (mounted.current) {
-        setPhase("complete");
+      if (isCurrent(generation)) {
+        runningRef.current = false;
+        setPhase(finished ? "complete" : "review");
         setUploadProgress(null);
         onRunningChange?.(false);
         if (completedThisRun > 0) onHistoryChanged?.();
@@ -497,23 +682,43 @@ export const BatchAnalysisPanel = forwardRef<
     }
   };
 
-  const start = () => {
-    const ids = itemsRef.current
+  const start = async () => {
+    if (disabled || runningRef.current || preflightError || !checkExpiration()) return;
+    const queued = () => itemsRef.current
       .filter((item) => item.status === "queued")
       .map((item) => item.id);
-    if (ids.length) void processIds(ids);
+    if (recovering) {
+      const generation = beginCheck();
+      updateItems((current) => current.map((item) =>
+        item.status === "queued" ? { ...item, status: "identifying" } : item,
+      ));
+      if (!(await reviewPreflight(generation, true)) || !isCurrent(generation)) return;
+    }
+    void processIds(queued());
   };
 
-  const retryFailed = () => {
-    const failed = itemsRef.current.filter((item) => item.status === "failed");
+  const retryFailed = async () => {
+    if (disabled || runningRef.current || !checkExpiration()) return;
+    const failedIds = itemsRef.current.filter((item) => item.status === "failed").map(({ id }) => id);
+    if (!failedIds.length) return;
+    const generation = beginCheck();
     updateItems((currentItems) =>
       currentItems.map((item) =>
         item.status === "failed"
-          ? { ...item, status: "queued", error: null }
+          ? { ...item, status: "identifying", error: null }
           : item,
       ),
     );
-    void processIds(failed.map((item) => item.id));
+    if (!(await reviewPreflight(generation, true)) || !isCurrent(generation)) return;
+    const queued = itemsRef.current.some((item) => item.status === "queued" && failedIds.includes(item.id));
+    if (queued) void processIds(failedIds);
+    else setPhase("complete");
+  };
+
+  const discard = (button: HTMLButtonElement) => {
+    if (runningRef.current || !forgetCheckpoint()) return;
+    if (document.activeElement === button) discardedButton.current = button;
+    resetQueue();
   };
 
   const cancel = () => {
@@ -546,18 +751,19 @@ export const BatchAnalysisPanel = forwardRef<
         </div>
         <div className="batch-analysis-source-actions">
           <button
+            ref={importButtonRef}
             className="button button-secondary"
             disabled={
               disabled || phase === "running" || phase === "identifying"
             }
             onClick={() => inputRef.current?.click()}
           >
-            {t("analysis.importCampaign")}
+            {t(recovering ? "batch.resume.reselect" : "analysis.importCampaign")}
           </button>
           <button
             className="button button-secondary"
             disabled={
-              disabled || phase === "running" || phase === "identifying"
+              disabled || recovering || phase === "running" || phase === "identifying"
             }
             onClick={() => folderInputRef.current?.click()}
           >
@@ -585,11 +791,13 @@ export const BatchAnalysisPanel = forwardRef<
           multiple
           hidden
           aria-label={t("batch.snapshotFolderPickerAria")}
-          disabled={disabled || phase === "running"}
+          disabled={disabled || recovering || phase === "running"}
           {...({ webkitdirectory: "" } as Record<string, string>)}
           onChange={(event) => {
             const selected = Array.from(event.target.files ?? []);
-            if (selected.length) {
+            if (selected.length && !disabled && !recovering && !runningRef.current) {
+              invalidate();
+              forgetCheckpoint();
               updateItems([]);
               setPhase("idle");
               setPreflightError("");
@@ -604,6 +812,39 @@ export const BatchAnalysisPanel = forwardRef<
           }}
         />
       </div>
+
+      {(checkpoint.session || checkpoint.issue) && (
+        <div className="batch-analysis-complete">
+          <div role="status">
+            {checkpoint.session && (
+              <>
+                <strong>{t(recovering ? "batch.resume.title" : "batch.resume.saved")}</strong>
+                <span>{t(recovering ? "batch.resume.body" : "batch.resume.savedBody")}</span>
+                {recovering && preflightError && (
+                  <span>{t("batch.resume.lastConfirmed", {
+                    confirmed: checkpoint.session.items.filter((item) => item.confirmed).length,
+                    total: checkpoint.session.items.length,
+                  })}</span>
+                )}
+                {recovering && counts.missing > 0 && phase !== "identifying" && (
+                  <span>{t("batch.resume.waiting", { count: counts.missing })}</span>
+                )}
+                {recovering && unmatched > 0 && (
+                  <span>{t("batch.resume.unmatched", { count: unmatched })}</span>
+                )}
+              </>
+            )}
+            {checkpoint.issue && <span>{t(`batch.resume.${checkpoint.issue}`)}</span>}
+          </div>
+          <button
+            className="button button-secondary"
+            disabled={runningRef.current}
+            onClick={(event) => discard(event.currentTarget)}
+          >
+            {t("batch.resume.discard")}
+          </button>
+        </div>
+      )}
 
       <aside
         className="snapshotter-onboarding"
@@ -788,8 +1029,9 @@ export const BatchAnalysisPanel = forwardRef<
           {phase === "identifying" && (
             <div className="batch-analysis-progress" role="status">
               <span className="spinner" aria-hidden="true" />
-              {t("batch.analyzing")} {identifyProgress.done} /{" "}
-              {identifyProgress.total}…
+              {identifyProgress.total > 0
+                ? `${t("batch.analyzing")} ${identifyProgress.done} / ${identifyProgress.total}…`
+                : t("batch.resume.checking")}
             </div>
           )}
 
@@ -810,7 +1052,7 @@ export const BatchAnalysisPanel = forwardRef<
                   {t("batch.processed", { processed, total: items.length })}
                 </span>
                 {current && (
-                  <span>{t("batch.current", { name: current.file.name })}</span>
+                  <span>{t("batch.current", { name: current.name })}</span>
                 )}
                 {current?.status === "uploading" && (
                   <SaveUploadProgress progress={uploadProgress} />
@@ -834,7 +1076,7 @@ export const BatchAnalysisPanel = forwardRef<
           {phase === "complete" && (
             <div className="batch-analysis-complete" role="status">
               <div>
-                <strong>{t("batch.complete")}</strong>
+                <strong>{t(recovering && counts.missing ? "batch.resume.partial" : "batch.complete")}</strong>
                 <span>{completionSummary}</span>
               </div>
               <div className="batch-analysis-actions">
@@ -917,7 +1159,7 @@ export const BatchAnalysisPanel = forwardRef<
                     counts.queued > 0 &&
                     !preflightError && (
                       <button className="button button-primary" onClick={start}>
-                        {t("batch.analyzeNew", { count: counts.queued })}
+                        {t(recovering ? "batch.resume.continue" : "batch.analyzeNew", { count: counts.queued })}
                       </button>
                     )}
                   {phase === "running" && counts.queued > 0 && (
@@ -949,14 +1191,14 @@ export const BatchAnalysisPanel = forwardRef<
                       return (
                         <tr key={item.id}>
                           <td>
-                            <strong>{item.file.name}</strong>
+                            <strong>{item.name}</strong>
                             {item.gameDate && <span>{item.gameDate}</span>}
                           </td>
                           <td className="num">
-                            {formatFileSize(
+                            {item.file ? formatFileSize(
                               item.file.size,
                               i18n.resolvedLanguage ?? i18n.language,
-                            )}
+                            ) : "—"}
                           </td>
                           <td>
                             <span

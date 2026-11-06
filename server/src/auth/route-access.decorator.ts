@@ -2,7 +2,11 @@ import { SetMetadata } from '@nestjs/common';
 
 export const IS_PUBLIC_ROUTE = Symbol('IS_PUBLIC_ROUTE');
 export const LOCAL_SAVE_ACCESS = Symbol('LOCAL_SAVE_ACCESS');
+export const BATCH_ACCOUNT_BINDING = Symbol('BATCH_ACCOUNT_BINDING');
+export const EXPECTED_BATCH_ACCOUNT_HEADER = 'X-Expected-Batch-Account';
 
 export const Public = () => SetMetadata(IS_PUBLIC_ROUTE, true);
 export const LocalSaveRoute = () => SetMetadata(LOCAL_SAVE_ACCESS, 'route');
 export const LocalSaveInput = () => SetMetadata(LOCAL_SAVE_ACCESS, 'input');
+export const BindBatchAccount = (mode: 'always' | 'batch-response') =>
+  SetMetadata(BATCH_ACCOUNT_BINDING, mode);

@@ -47,6 +47,12 @@ export interface PersistedAnalysis {
   comparisonContext: SaveComparisonContext;
 }
 
+type ArtifactRead =
+  | { status: 'readable'; value: PersistedAnalysis }
+  | { status: 'missing' | 'invalid' | 'uncertain' };
+
+class InvalidResultArtifact extends Error {}
+
 export interface PersistedResultReference {
   hash: string;
   analyzedAt: string;
@@ -312,17 +318,33 @@ export class PersistedAnalysisResultService {
 
   /** Caller holds the write queue, or has awaited it. Never await it recursively. */
   private async readArtifact(key: string): Promise<PersistedAnalysis | null> {
+    const artifact = await this.readArtifactState(key);
+    return artifact.status === 'readable' ? artifact.value : null;
+  }
+
+  async verifyArtifact(hash: string): Promise<ArtifactRead['status']> {
+    const key = this.key(hash);
+    await this.pending;
+    return (await this.readArtifactState(key, false)).status;
+  }
+
+  private async readArtifactState(
+    key: string,
+    cacheUncertainFailure = true,
+  ): Promise<ArtifactRead> {
     const endLoad = currentAnalyzeRequestProfile()?.begin('artifactLoadMs');
+    let found = false;
     try {
-      if (!(await this.checkDirectory())) return null;
+      if (!(await this.checkDirectory())) return { status: 'missing' };
       const file = this.path(key);
       const entry = await lstat(file);
+      found = true;
       if (
         !entry.isFile() ||
         entry.isSymbolicLink() ||
         entry.size > MAX_JSON_BYTES
       )
-        throw new Error('Unsafe result file');
+        throw new InvalidResultArtifact();
       const json = await decompress(await readFile(file), {
         maxOutputLength: MAX_JSON_BYTES,
       });
@@ -335,23 +357,34 @@ export class PersistedAnalysisResultService {
         !Number.isFinite(Date.parse(envelope.savedAt)) ||
         !isResult(envelope.result)
       )
-        throw new Error('Invalid persisted analysis');
+        throw new InvalidResultArtifact();
       const comparisonContext =
         envelope.formatVersion === 1
           ? unknownSaveComparisonContext()
           : normalizeSaveComparisonContext(envelope.comparisonContext);
-      if (!comparisonContext) throw new Error('Invalid persisted analysis');
+      if (!comparisonContext) throw new InvalidResultArtifact();
       this.invalid.delete(key);
-      return { result: envelope.result, comparisonContext };
+      return {
+        status: 'readable',
+        value: { result: envelope.result, comparisonContext },
+      };
     } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        this.invalid.add(key);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' && !found) return { status: 'missing' };
+      const malformed =
+        error instanceof InvalidResultArtifact ||
+        error instanceof SyntaxError ||
+        code === 'Z_DATA_ERROR' ||
+        code === 'Z_BUF_ERROR' ||
+        code === 'ERR_BUFFER_TOO_LARGE';
+      if (code !== 'ENOENT') {
+        if (malformed || cacheUncertainFailure) this.invalid.add(key);
         this.warn(
           'read',
           'A persisted analysis is unavailable or incompatible. Re-analyze the original save to replace it.',
         );
       }
-      return null;
+      return { status: malformed ? 'invalid' : 'uncertain' };
     } finally {
       endLoad?.();
     }

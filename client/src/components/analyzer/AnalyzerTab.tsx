@@ -70,6 +70,7 @@ import {
   type AnalysisSection,
 } from "@/lib/product-telemetry";
 import { useAppTranslation } from "@/i18n";
+import { useAuthenticatedAccountId } from "@/components/auth/authenticated-account";
 
 const Plot = React.lazy(() => import("react-plotly.js"));
 
@@ -437,6 +438,7 @@ export function AnalyzerTab({
 } = {}) {
   const { t } = useAppTranslation();
   const readOnly = readOnlyResult !== undefined;
+  const accountId = useAuthenticatedAccountId();
   const BASE = usePlotTheme();
   const [status, setStatus] = useState<{
     type: "idle" | "loading" | "ok" | "error" | "busy" | "warning";
@@ -1199,7 +1201,9 @@ export function AnalyzerTab({
           />
 
           <BatchAnalysisPanel
+            key={accountId}
             ref={batchPanelRef}
+            accountId={accountId ?? undefined}
             disabled={status.type === "loading"}
             onRunningChange={(running) => {
               if (running) {

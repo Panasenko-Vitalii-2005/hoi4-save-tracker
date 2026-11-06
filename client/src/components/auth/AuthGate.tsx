@@ -1,11 +1,17 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   apiFetch,
+  BATCH_ACCOUNT_MISMATCH_EVENT,
   CSRF_REJECTED_EVENT,
   SESSION_EXPIRED_EVENT,
 } from "@/lib/api-client";
 import { useAppTranslation } from "@/i18n";
 import { rateLimitMessage } from "@/lib/rate-limit";
+import {
+  AUTH_ACCOUNT_CHANGED_KEY,
+  AuthenticatedAccount,
+  notifyAuthAccountChanged,
+} from "./authenticated-account";
 import "./auth.css";
 
 interface AuthUser {
@@ -183,10 +189,20 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const [expired, setExpired] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [message, setMessage] = useState("");
+  const authRevision = useRef(0);
+  const renderRevision = authRevision.current;
+
+  const recheckAccount = useCallback(() => {
+    authRevision.current++;
+    setStatus("loading");
+    setMessage("");
+    setRetry((value) => value + 1);
+  }, []);
 
   useEffect(() => {
-    let active = true;
+    const revision = authRevision.current;
     const controller = new AbortController();
+    const current = () => !controller.signal.aborted && revision === authRevision.current;
     void (async () => {
       try {
         const response = await apiFetch(
@@ -195,42 +211,49 @@ export function AuthGate({ children }: { children: ReactNode }) {
           "public",
         );
         if (response.status === 401) {
-          if (active) setStatus("signed-out");
+          if (current()) setStatus("signed-out");
           return;
         }
         if (!response.ok) throw new Error("Authentication unavailable");
         const authenticated = await readUser(response);
-        if (active) {
+        if (current()) {
           setUser(authenticated);
           setStatus("ready");
+          setExpired(false);
         }
       } catch {
-        if (active) setStatus("unavailable");
+        if (current()) setStatus("unavailable");
       }
     })();
-    return () => {
-      active = false;
-      controller.abort();
-    };
+    return () => controller.abort();
   }, [retry]);
 
   useEffect(() => {
     const endSession = () => {
+      authRevision.current++;
       setExpired(true);
       setStatus("signed-out");
       setMessage("");
     };
     const csrfFailure = () => setMessage(t("auth.csrf"));
+    const accountChanged = (event: StorageEvent) => {
+      if (event.key === AUTH_ACCOUNT_CHANGED_KEY && event.newValue) recheckAccount();
+    };
     window.addEventListener(SESSION_EXPIRED_EVENT, endSession);
     window.addEventListener(CSRF_REJECTED_EVENT, csrfFailure);
+    window.addEventListener(BATCH_ACCOUNT_MISMATCH_EVENT, recheckAccount);
+    window.addEventListener("storage", accountChanged);
     return () => {
       window.removeEventListener(SESSION_EXPIRED_EVENT, endSession);
       window.removeEventListener(CSRF_REJECTED_EVENT, csrfFailure);
+      window.removeEventListener(BATCH_ACCOUNT_MISMATCH_EVENT, recheckAccount);
+      window.removeEventListener("storage", accountChanged);
     };
-  }, [t]);
+  }, [recheckAccount, t]);
 
   const logout = async () => {
     if (loggingOut) return;
+    const revision = authRevision.current;
     setLoggingOut(true);
     setMessage("");
     try {
@@ -239,7 +262,13 @@ export function AuthGate({ children }: { children: ReactNode }) {
         { method: "POST" },
         "public",
       );
+      notifyAuthAccountChanged();
       if (!response.ok) throw new Error("Logout unavailable");
+      if (revision !== authRevision.current) {
+        recheckAccount();
+        return;
+      }
+      authRevision.current++;
       setUser(null);
       setExpired(false);
       setStatus("signed-out");
@@ -266,10 +295,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
             <p>{t("auth.unavailableBody")}</p>
             <button
               className="button button-secondary"
-              onClick={() => {
-                setStatus("loading");
-                setRetry((value) => value + 1);
-              }}
+              onClick={recheckAccount}
             >
               {t("common.retry")}
             </button>
@@ -280,6 +306,12 @@ export function AuthGate({ children }: { children: ReactNode }) {
         <AuthForm
           expired={expired}
           onAuthenticated={(authenticated) => {
+            notifyAuthAccountChanged();
+            if (renderRevision !== authRevision.current) {
+              recheckAccount();
+              return;
+            }
+            authRevision.current++;
             setUser(authenticated);
             setStatus("ready");
             setExpired(false);
@@ -306,7 +338,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
             </button>
             {message && <p role="alert">{message}</p>}
           </div>
-          {children}
+          <AuthenticatedAccount.Provider value={status === "ready" ? user.id : null}>
+            {children}
+          </AuthenticatedAccount.Provider>
         </div>
       )}
     </>

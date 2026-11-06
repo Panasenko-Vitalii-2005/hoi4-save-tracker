@@ -2,6 +2,8 @@ import { canPrepareSaveUpload, prepareSaveUpload } from "./save-upload-transport
 
 export const SESSION_EXPIRED_EVENT = "hoi4:session-expired";
 export const CSRF_REJECTED_EVENT = "hoi4:csrf-rejected";
+export const BATCH_ACCOUNT_MISMATCH_EVENT = "hoi4:batch-account-mismatch";
+export const EXPECTED_BATCH_ACCOUNT_HEADER = "X-Expected-Batch-Account";
 
 const CSRF_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 let csrfBootstrap: Promise<string> | null = null;
@@ -58,14 +60,16 @@ export async function apiFetch(
     headers,
     credentials: "include",
   });
-  await announceAuthFailure(response, access);
+  await announceAuthFailure(response, access, init.signal);
   return response;
 }
 
 async function announceAuthFailure(
   response: Response,
   access: "private" | "public" = "private",
+  signal?: AbortSignal | null,
 ): Promise<void> {
+  if (signal?.aborted) return;
   if (access === "private" && response.status === 401)
     window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
   if (response.status === 403) {
@@ -73,13 +77,10 @@ async function announceAuthFailure(
       .clone()
       .json()
       .catch(() => null);
-    if (
-      body &&
-      typeof body === "object" &&
-      "code" in body &&
-      body.code === "CSRF_INVALID"
-    )
-      window.dispatchEvent(new Event(CSRF_REJECTED_EVENT));
+    if (signal?.aborted || !body || typeof body !== "object" || !("code" in body)) return;
+    if (body.code === "CSRF_INVALID") window.dispatchEvent(new Event(CSRF_REJECTED_EVENT));
+    if (access === "private" && body.code === "BATCH_ACCOUNT_MISMATCH")
+      window.dispatchEvent(new Event(BATCH_ACCOUNT_MISMATCH_EVENT));
   }
   // Never replay an unsafe operation automatically after either failure.
 }
@@ -94,14 +95,18 @@ export async function apiAnalyzeUpload(
   body: FormData,
   {
     batch = false,
+    expectedAccountId,
     signal,
+    beforeSend,
     onPreparing,
     onUploading,
     onProgress,
     onUploaded,
   }: {
     batch?: boolean;
+    expectedAccountId?: string;
     signal?: AbortSignal;
+    beforeSend?: () => void;
     onPreparing?: () => void;
     onUploading?: () => void;
     onProgress?: (progress: SaveUploadProgress) => void;
@@ -114,6 +119,8 @@ export async function apiAnalyzeUpload(
   if (signal?.aborted) throw aborted();
   if (canPrepareSaveUpload(body))
     body = await prepareSaveUpload(body, signal, onPreparing);
+  if (signal?.aborted) throw aborted();
+  beforeSend?.();
   if (signal?.aborted) throw aborted();
   onUploading?.();
   const response = await new Promise<Response>((resolve, reject) => {
@@ -189,6 +196,8 @@ export async function apiAnalyzeUpload(
       xhr.open("POST", batch ? "/api/analyze?response=batch" : "/api/analyze");
       xhr.withCredentials = true;
       xhr.setRequestHeader("X-CSRF-Token", token);
+      if (batch && expectedAccountId)
+        xhr.setRequestHeader(EXPECTED_BATCH_ACCOUNT_HEADER, expectedAccountId);
       // Browser supplies the multipart Content-Type/boundary; never set it here.
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
@@ -197,6 +206,6 @@ export async function apiAnalyzeUpload(
       finish(() => reject(error));
     }
   });
-  await announceAuthFailure(response);
+  await announceAuthFailure(response, "private", signal);
   return response;
 }
