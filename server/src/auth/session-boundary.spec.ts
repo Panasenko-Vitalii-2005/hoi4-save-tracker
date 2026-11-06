@@ -429,7 +429,7 @@ describe('HTTP session security boundary', () => {
 
     const intercept = jest
       .spyOn(SaveUploadInterceptor.prototype, 'intercept')
-      .mockReturnValue(of({ accepted: true }));
+      .mockResolvedValue(of({ accepted: true }));
     try {
       const upload = (token: string, expected?: string) => {
         const pending = request(app.getHttpServer())

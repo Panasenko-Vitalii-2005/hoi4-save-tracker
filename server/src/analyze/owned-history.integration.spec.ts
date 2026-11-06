@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseService } from '../database/database.service';
-import { applyMigrations, loadMigrations } from '../database/migrations';
+import {
+  applyMigrations,
+  loadMigrations,
+  type Migration,
+} from '../database/migrations';
 import { AnalysisOwnershipRepository } from './analysis-ownership.repository';
 import { AnalysisOwnershipService } from './analysis-ownership.service';
 import { PersistedAnalysisResultService } from './persisted-analysis-result.service';
@@ -23,6 +27,7 @@ describeDatabase(
     let pool: Pool;
     let database: DatabaseService;
     let directory: string;
+    const appliedMigrations: Migration[] = [];
     const envNames = [
       'HOI4_RECENT_ANALYSES_FILE',
       'HOI4_ANALYSIS_RESULTS_DIR',
@@ -45,8 +50,10 @@ describeDatabase(
       const migrations = await loadMigrations();
       for (const migration of migrations.filter(
         (entry) => entry.version < '0006',
-      ))
+      )) {
         await pool.query(migration.sql);
+        appliedMigrations.push(migration);
+      }
       directory = await mkdtemp(join(tmpdir(), 'hoi4-pg-owned-history-'));
       process.env.HOI4_RECENT_ANALYSES_FILE = join(directory, 'recent.json');
       process.env.HOI4_ANALYSIS_RESULTS_DIR = join(directory, 'results');
@@ -84,6 +91,7 @@ describeDatabase(
         (entry) => entry.version === '0006',
       )!;
       await pool.query(migration.sql);
+      appliedMigrations.push(migration);
       expect(
         (
           await pool.query(
@@ -92,16 +100,28 @@ describeDatabase(
           )
         ).rows,
       ).toEqual([{ pinned: true, history_metadata: null }]);
-      // Register already applied migration checksums, then prove ordinary migration execution is idempotent.
+      // Register only the SQL executed by the fixture so the runner applies 0007.
       await pool.query(
         'CREATE TABLE hoi4_schema_migrations(version text PRIMARY KEY, name text, checksum text, applied_at timestamptz DEFAULT now())',
       );
-      for (const entry of await loadMigrations())
+      for (const entry of appliedMigrations)
         await pool.query(
           'INSERT INTO hoi4_schema_migrations(version,name,checksum) VALUES($1,$2,$3)',
           [entry.version, entry.name, entry.checksum],
         );
-      await expect(applyMigrations(pool)).resolves.toHaveLength(6);
+
+      const statuses = await applyMigrations(pool);
+      expect(statuses).toHaveLength(7);
+      expect(statuses.at(-1)).toMatchObject({ version: '0007', applied: true });
+      expect(
+        (
+          await pool.query(
+            'SELECT durable_acquired_at FROM analysis_ownership WHERE user_id=$1',
+            [existingUser],
+          )
+        ).rows,
+      ).toEqual([{ durable_acquired_at: null }]);
+      await expect(applyMigrations(pool)).resolves.toEqual(statuses);
 
       let ownership = new AnalysisOwnershipService(
         new AnalysisOwnershipRepository(database),
