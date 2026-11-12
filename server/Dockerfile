@@ -1,4 +1,4 @@
-FROM node:22-alpine AS build
+FROM node:22.23.5-alpine3.24@sha256:12f54cafa58d0e96554ae05871e29663ff7241836377dc9a7916449b8adb062c AS build
 
 WORKDIR /app/server
 COPY server/package*.json ./
@@ -6,7 +6,7 @@ RUN npm ci
 COPY server/ ./
 RUN npm run build
 
-FROM node:22-alpine AS runtime
+FROM node:22.23.5-alpine3.24@sha256:12f54cafa58d0e96554ae05871e29663ff7241836377dc9a7916449b8adb062c AS runtime
 
 ENV NODE_ENV=production \
     PORT=3001
