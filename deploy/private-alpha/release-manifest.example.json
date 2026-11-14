@@ -90,6 +90,19 @@
     }
   },
   "services": ["backend"],
+  "runtimeEnvironmentChanges": {
+    "backend": {
+      "previousImageId": "sha256:REPLACE_PREVIOUS_IMAGE_ID",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "changes": [
+        {
+          "key": "NODE_VERSION",
+          "before": { "present": true, "value": "22.23.3" },
+          "after": { "present": true, "value": "22.23.5" }
+        }
+      ]
+    }
+  },
   "baselineContainers": {
     "backend": {
       "id": "REPLACE_CONTAINER_ID",

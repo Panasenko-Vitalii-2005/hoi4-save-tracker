@@ -111,18 +111,34 @@ selected with a tag. Missing/mismatched creator evidence fails closed. It does n
 authorize editing labels to force a match. The local Compose version must match
 the creator (Docker Desktop's packaging suffix alone is ignored).
 
-Creator image identity is version-specific: legacy Compose v2 through v2.40.2
-records the inspected image ID; v5.6.0 can record a platform-specific runnable
-manifest digest instead. The verifier independently requests local Engine image
+Creator image identity is version-specific: reviewed legacy Compose v2.40.2
+records the inspected image ID; exactly v5.5.1 and v5.6.0 can record a
+platform-specific runnable manifest digest instead. The verifier independently requests local Engine image
 inspect with `manifests=true` (API >=1.48), **by the approved immutable image ID**,
 and checks the unique available native-platform image manifest, not an arbitrary
 registry/index digest or a container label alone. The actual container `.Image`
 must still match the approved ID. Classic-store / older-API image-ID behavior
 and the single locally-built manifest fallback are supported when independently
 verifiable. Missing/ambiguous/unavailable evidence fails closed. There is no
-network/registry lookup or image acquisition. Source: Compose v5.6.0
+network/registry lookup or image acquisition. Sources: Compose v5.5.1
+[`images.go`](https://github.com/docker/compose/blob/v5.5.1/pkg/compose/images.go),
+[`build.go`](https://github.com/docker/compose/blob/v5.5.1/pkg/compose/build.go) and v5.6.0
 [`images.go`](https://github.com/docker/compose/blob/v5.6.0/pkg/compose/images.go)
 and [`build.go`](https://github.com/docker/compose/blob/v5.6.0/pkg/compose/build.go).
+
+The v5.5.1 annotated tag resolves to commit
+`5f94fb0aa42a2cd1248c6e6c7fafb87546b9c8de`. The reviewed `images.go`,
+`build.go`, and `hash.go` SHA-256 values are respectively
+`0605217f661712ce3727d921aed59a5d014c838dd67ce330a0c8ca03d0905ae1`,
+`ac96aafcf99c98724476714454a59ed21ae33e52103f537eb23c534a9b90b261`, and
+`469cc49a2fce87d70356dee39a56d048bff80497a04f61e1b56ea46ed4406112`.
+Native manifest selection is identical to v5.6.0: available image-kind entries
+are selected by platform; attestations are excluded. The guard remains stricter
+for ambiguous native matches. The existing independently verified classic-store
+and old-API fallbacks are unchanged. Explicit service platforms remain unsupported.
+ServiceHash in v5.5.1 hashes the trimmed service struct JSON; v5.6.0 freezes
+top-level JSON key order. Continue delegating hash calculation to the exact
+creator-matching CLI, never to a JavaScript reimplementation or another version.
 
 This deliberately supports native Linux amd64 and arm64/v8 only, not emulated
 images, explicit service `platform`, unreviewed newer Compose identity algorithms
@@ -140,6 +156,42 @@ history. Build instructions are never executed or used as source provenance.
 Unsupported critical Compose fields, anonymous image volumes, and unverified
 daemon-default resource settings are refused, not assumed equivalent. This is a
 conservative image-only subset, not a general Compose reconciliation engine.
+
+### Explicit runtime metadata transitions
+
+Without `runtimeEnvironmentChanges`, inherited image configuration must still
+match exactly. The optional operational-manifest object may contain `backend`
+and/or `frontend` only when those services are authorized for recreation.
+Each entry contains `previousImageId`, `imageId` (exactly matching that service's
+immutable image pair), and a nonempty `changes` array. Every change has `key`,
+`before`, and `after`. A state is exactly `{ "present": true, "value": "22.23.5" }`
+or `{ "present": false }`; absent is never an empty string. Identical states,
+duplicate keys, unused changes, extra fields and malformed values are rejected.
+
+Only `NODE_VERSION` for backend and `NGINX_VERSION`, `ACME_VERSION`, `NJS_VERSION`,
+`NJS_RELEASE` for frontend can be reviewed. Values must be exact short ASCII
+version/release strings. Derive both sides from independently verified image
+metadata; never substitute a locally tested old image for the actual production
+rollback image. The example is non-deployable and demonstrates backend only.
+Frontend component removal must explicitly approve each present-to-absent state.
+This option is not available to the isolated recovery compatibility profile.
+
+The complete operational manifest and its image-bound approvals enter the plan
+token and receipt manifest hash. Compose overrides for approved keys are refused.
+Unrelated environment, labels, command, entrypoint, user, health, mounts, networks,
+HostConfig and persistence protections remain strict. Duplicate image/runtime Env
+keys are rejected. With approval, raw image defaults are also compared so Compose
+overrides cannot hide unrelated changes. No generic ignore list or command-line
+bypass exists.
+
+Baseline runtime comparison first checks each actual value against the correct
+side of the immutable image pair, then projects only the approved candidate Env
+delta back to baseline on a clone. `containerFingerprint()` and raw fingerprints
+stored in receipts/currentRecords are unchanged. The same comparison is used in
+planning, attempted-container ownership checks, no-op and rollback, including
+partial rollout. Unknown drift and indeterminate operations still fail closed.
+Mocked tests establish source behavior only; they do not establish production
+Compose execution or data compatibility of the actual production rollback pair.
 
 ## Private state and locks
 

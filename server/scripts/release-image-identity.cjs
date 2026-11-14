@@ -1,6 +1,7 @@
 /* Independently reconstruct Compose image creator evidence. Read-only local
  * Engine API only: ordinary `docker image inspect` does not request manifests.
- * Algorithm reference: docker/compose v5.6.0 pkg/compose/images.go and build.go. */
+ * Algorithm reference: docker/compose v5.5.1 and v5.6.0 images.go/build.go.
+ * Their native manifest selection is identical; service hashes use the matching CLI. */
 'use strict';
 const http = require('node:http');
 const compat = require('./release-compose-compatibility.cjs');
@@ -101,7 +102,7 @@ function verifyCreatorImage(
     requireEvidence(label === image.Id);
     return;
   }
-  requireEvidence(version === '5.6.0');
+  requireEvidence(['5.5.1', '5.6.0'].includes(version));
   const evidence = read(); // Always read, even if a forged label equals .Image.
   const inspected = evidence.image;
   requireEvidence(

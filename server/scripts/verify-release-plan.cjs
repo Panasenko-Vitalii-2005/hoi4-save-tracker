@@ -21,6 +21,10 @@ const ROLES = ['base', 'privateAlpha', 'releaseBase', 'releaseImages', 'proxy'];
 const ID = /^sha256:[a-f0-9]{64}$/;
 const HEX = /^[a-f0-9]{64}$/;
 const REF = /^[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
+const RUNTIME_METADATA_KEYS = {
+  backend: ['NODE_VERSION'],
+  frontend: ['NGINX_VERSION', 'ACME_VERSION', 'NJS_VERSION', 'NJS_RELEASE'],
+};
 class ReleaseError extends Error {
   constructor(code) {
     super(code);
@@ -190,6 +194,7 @@ function validateManifest(m) {
   keys(m, [
     'schemaVersion',
     ...(Object.hasOwn(m, 'compatibilityProfile') ? ['compatibilityProfile'] : []),
+    ...(Object.hasOwn(m, 'runtimeEnvironmentChanges') ? ['runtimeEnvironmentChanges'] : []),
     'releaseId',
     'sourceRevisions',
     'docker',
@@ -374,7 +379,92 @@ function validateManifest(m) {
     'DISTINCT_LOCKS_REQUIRED',
   );
   absolute(m.stateDirectory);
+  validateRuntimeEnvironmentChanges(m);
   return m;
+}
+function validateRuntimeEnvironmentChanges(m) {
+  if (!Object.hasOwn(m, 'runtimeEnvironmentChanges')) return;
+  const approvals = m.runtimeEnvironmentChanges;
+  check(!m.compatibilityProfile && approvals && typeof approvals === 'object' &&
+    !Array.isArray(approvals), 'RUNTIME_ENVIRONMENT_APPROVAL');
+  const names = Object.keys(approvals);
+  check(names.length > 0 && names.length <= 2, 'RUNTIME_ENVIRONMENT_APPROVAL');
+  for (const name of names) {
+    check(Object.hasOwn(RUNTIME_METADATA_KEYS, name) && m.services.includes(name),
+      'RUNTIME_ENVIRONMENT_APPROVAL');
+    const approval = approvals[name], image = m.images[name];
+    keys(approval, ['previousImageId', 'imageId', 'changes'], 'RUNTIME_ENVIRONMENT_APPROVAL');
+    check(approval.previousImageId === image.previousImageId && approval.imageId === image.imageId &&
+      image.previousImageId !== image.imageId, 'RUNTIME_ENVIRONMENT_APPROVAL');
+    check(Array.isArray(approval.changes) && approval.changes.length > 0 &&
+      approval.changes.length <= RUNTIME_METADATA_KEYS[name].length, 'RUNTIME_ENVIRONMENT_APPROVAL');
+    const seen = new Set();
+    for (const change of approval.changes) {
+      keys(change, ['key', 'before', 'after'], 'RUNTIME_ENVIRONMENT_APPROVAL');
+      check(RUNTIME_METADATA_KEYS[name].includes(change.key) && !seen.has(change.key),
+        'RUNTIME_ENVIRONMENT_APPROVAL');
+      seen.add(change.key);
+      for (const state of [change.before, change.after]) {
+        check(state && typeof state.present === 'boolean', 'RUNTIME_ENVIRONMENT_APPROVAL');
+        keys(state, state.present ? ['present', 'value'] : ['present'], 'RUNTIME_ENVIRONMENT_APPROVAL');
+        if (state.present) check(typeof state.value === 'string' &&
+          /^[0-9][0-9A-Za-z.+_-]{0,63}$/.test(state.value), 'RUNTIME_ENVIRONMENT_APPROVAL');
+      }
+      check(hash(change.before) !== hash(change.after), 'RUNTIME_ENVIRONMENT_APPROVAL');
+    }
+  }
+}
+function readEnvironment(values, code) {
+  check(values == null || Array.isArray(values), code);
+  const entries = new Map();
+  for (const value of values || []) {
+    check(typeof value === 'string' && value.indexOf('=') > 0, code);
+    const at = value.indexOf('='), key = value.slice(0, at);
+    check(!entries.has(key), code);
+    entries.set(key, value.slice(at + 1));
+  }
+  return Object.fromEntries(entries);
+}
+function environmentState(env, key) {
+  return Object.hasOwn(env, key) ? { present: true, value: env[key] } : { present: false };
+}
+function setEnvironmentState(env, key, state) {
+  if (state.present) env[key] = state.value;
+  else delete env[key];
+}
+function verifyImageDefaults(m, name, images, service) {
+  const candidate = imageDefaults(images[0], service), previous = imageDefaults(images[1], service);
+  const approval = m.runtimeEnvironmentChanges?.[name];
+  if (approval) {
+    const rawCandidate = imageDefaults(images[0], {}), rawPrevious = imageDefaults(images[1], {});
+    const before = readEnvironment(images[1].Config?.Env, 'IMAGE_DEFAULT_ENVIRONMENT');
+    const after = readEnvironment(images[0].Config?.Env, 'IMAGE_DEFAULT_ENVIRONMENT');
+    for (const change of approval.changes) {
+      check(!Object.hasOwn(service.environment || {}, change.key), 'RUNTIME_ENVIRONMENT_OVERRIDE');
+      equal(environmentState(before, change.key), change.before, 'RUNTIME_ENVIRONMENT_CHANGE');
+      equal(environmentState(after, change.key), change.after, 'RUNTIME_ENVIRONMENT_CHANGE');
+      setEnvironmentState(candidate.Env, change.key, change.before);
+      setEnvironmentState(rawCandidate.Env, change.key, change.before);
+    }
+    equal(rawCandidate, rawPrevious, 'IMAGE_DEFAULT_CONFIG_CHANGE');
+  }
+  equal(candidate, previous, 'IMAGE_DEFAULT_CONFIG_CHANGE');
+}
+// Only baseline comparison is projected. Receipts keep containerRecord's raw hash.
+function baselineRuntimeFingerprint(m, name, container) {
+  const approval = m.runtimeEnvironmentChanges?.[name];
+  if (!approval) return containerFingerprint(container);
+  const candidate = container.Image === approval.imageId;
+  check(candidate || container.Image === approval.previousImageId, 'RUNTIME_IMAGE_DRIFT');
+  const copy = structuredClone(container);
+  const env = readEnvironment(copy.Config.Env, 'RUNTIME_ENVIRONMENT');
+  for (const change of approval.changes) {
+    equal(environmentState(env, change.key), candidate ? change.after : change.before,
+      'RUNTIME_ENVIRONMENT_CHANGE');
+    if (candidate) setEnvironmentState(env, change.key, change.before);
+  }
+  copy.Config.Env = Object.entries(env).map(([key, value]) => `${key}=${value}`);
+  return containerFingerprint(copy);
 }
 function loadManifest(file) {
   return validateManifest(
@@ -567,12 +657,7 @@ function caddyPolicy(config) {
 function imageDefaults(image, service) {
   const config = structuredClone(image.Config || {});
   config.Labels ||= {};
-  const environment = Object.fromEntries(
-    (config.Env || []).map((v) => {
-      const i = v.indexOf('=');
-      return [v.slice(0, i), v.slice(i + 1)];
-    }),
-  );
+  const environment = readEnvironment(config.Env, 'IMAGE_DEFAULT_ENVIRONMENT');
   for (const [key, value] of Object.entries(service.environment || {})) {
     check(value !== null, 'AMBIENT_SERVICE_ENVIRONMENT');
     environment[key] = String(value);
@@ -908,7 +993,7 @@ function createTool(options = {}) {
     validateConfigs(m, before, after);
     const inspectedImages = {};
     for (const [name, spec] of Object.entries(m.images)) {
-      const defaults = [];
+      const imagePair = [];
       for (const [reference, id] of [
         [spec.reference, spec.imageId],
         [spec.previousReference, spec.previousImageId],
@@ -928,12 +1013,10 @@ function createTool(options = {}) {
               images[0].Architecture === 'arm64'),
           'IMAGE_PLATFORM',
         );
-        defaults.push(
-          imageDefaults(images[0], runtimeModel(after.services[name])),
-        );
+        imagePair.push(images[0]);
         inspectedImages[id] = images[0];
       }
-      equal(defaults[0], defaults[1], 'IMAGE_DEFAULT_CONFIG_CHANGE');
+      verifyImageDefaults(m, name, imagePair, runtimeModel(after.services[name]));
     }
     const ids = docker(m, [
       'ps',
@@ -1165,7 +1248,7 @@ function createTool(options = {}) {
         equal(record, baseline, 'PROTECTED_CONTAINER_DRIFT');
       else {
         check(
-          record.configurationSha256 === baseline.configurationSha256,
+          baselineRuntimeFingerprint(m, name, c) === baseline.configurationSha256,
           'RUNTIME_CONFIG_DRIFT',
         );
         if (c.Id === baseline.id)
@@ -1264,7 +1347,7 @@ function createTool(options = {}) {
         [m.images[name].imageId, m.images[name].previousImageId].includes(
           c.Image,
         ) &&
-        containerFingerprint(c) ===
+        baselineRuntimeFingerprint(m, name, c) ===
           m.baselineContainers[name].configurationSha256,
       'ATTEMPT_CONTAINER_UNSAFE',
     );

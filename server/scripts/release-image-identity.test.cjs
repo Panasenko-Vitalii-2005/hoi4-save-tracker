@@ -94,6 +94,42 @@ test('legacy Compose creator uses independently approved image ID without manife
   assert.throws(() => verify(d), /COMPOSE_CREATOR_IMAGE_EVIDENCE/);
 });
 
+// Operator-supplied production identities in synthetic Engine responses only.
+for (const [name, imageId, manifestId] of [
+  ['backend', 'sha256:208edce139700efad7f29710cf0cee9786f72e878845bb2200494f522d5c9086', 'sha256:764857911313c47b58f46b95e904c2b496a8f456d0a9eee2e02e9870c452c3d1'],
+  ['frontend', 'sha256:7115722c96c3343fceb12a6e2271f99bba85a9611d1b6314432df380b1a7b645', 'sha256:05ed9acc0b9abe445e9b29f4703f427199e3b32b1064e1937587941cbbdb2307'],
+]) test(`Compose 5.5.1 reconstructs supplied ${name} runnable identity and excludes attestation`, () => {
+  const d = data();
+  d.input.version = '5.5.1';
+  d.input.container.Image = imageId;
+  d.input.container.Config.Labels['com.docker.compose.image'] = manifestId;
+  d.input.container.Config.Labels['com.docker.compose.version'] = '5.5.1';
+  d.input.image.Id = d.evidence.image.Id = imageId;
+  d.evidence.image.Manifests = [manifest(manifestId), { ID: image('attestation'), Kind: 'attestation', Available: true }];
+  verify(d);
+});
+for (const [name, mutate] of [
+  ['index substituted for runnable', (d) => { d.input.container.Config.Labels['com.docker.compose.image'] = approved; }],
+  ['incorrect runnable', (d) => { d.input.container.Config.Labels['com.docker.compose.image'] = image('wrong'); }],
+  ['missing manifest data', (d) => { delete d.evidence.image.Manifests; }],
+  ['ambiguous matching manifests', (d) => { d.evidence.image.Manifests.push(manifest(image('second'))); }],
+  ['wrong native platform', (d) => { d.evidence.image.Manifests = [manifest(runnable, { os: 'linux', architecture: 'arm64' })]; }],
+  ['unavailable runnable', (d) => { d.evidence.image.Manifests[0].Available = false; }],
+  ['attestation is not runnable', (d) => { d.evidence.image.Manifests[0].Kind = 'attestation'; }],
+  ['different inspected image', (d) => { d.evidence.image.Id = image('other'); }],
+  ['different daemon', (d) => { d.evidence.daemon.ID = 'other-daemon'; }],
+]) test(`Compose 5.5.1 rejects ${name}`, () => {
+  const d = data(); d.input.version = '5.5.1'; mutate(d);
+  assert.throws(() => verify(d), { message: 'COMPOSE_CREATOR_IMAGE_EVIDENCE' });
+});
+test('Compose 5.5.1 retains verified classic-store fallback only without manifest data', () => {
+  const d = data();d.input.version = '5.5.1';
+  d.evidence.daemon.Driver = 'overlay2';d.evidence.daemon.DriverStatus = [];
+  delete d.evidence.image.Manifests;
+  d.input.container.Config.Labels['com.docker.compose.image'] = approved;
+  verify(d);
+});
+
 function ubuntuData() {
   const compat = require('./release-compose-compatibility.cjs'), p = compat.profile(compat.RECOVERY), d = data();
   Object.assign(d.input, {version: p.cliVersion, compatibilityProfile: p.id,
