@@ -193,6 +193,88 @@ partial rollout. Unknown drift and indeterminate operations still fail closed.
 Mocked tests establish source behavior only; they do not establish production
 Compose execution or data compatibility of the actual production rollback pair.
 
+### Reviewed empty-default representation profile
+
+The optional operational-manifest field
+`"imageConfigEquivalence": "docker-empty-defaults-208edce-7115722-v1"`
+is an explicit opt-in for exactly the approved backend `208edce...` -> `76bb33d...`
+and frontend `7115722...` -> `4ac7843...` immutable image ID pairs. Both application
+services must be authorized; the recovery compatibility profile is excluded.
+The complete IDs are pinned in the verifier, not inferred from tags or prefixes.
+The profile is included in the existing manifest hash and plan approval token.
+No operational manifest, approval or receipt is created by this documentation.
+
+Only these directed raw Config representations are accepted:
+
+| Service | Field | Previous | Candidate |
+| --- | --- | --- | --- |
+| backend | Labels | absent | null |
+| backend/frontend | OnBuild | absent | null |
+| backend/frontend | User | absent | empty string |
+| backend/frontend | Volumes | absent | null |
+
+The Docker/OCI semantics justify this narrow set: OCI optional null is equivalent
+to omission; Docker's typed config uses nil maps/slices for omitted/null
+Labels, Volumes and OnBuild, and the same zero-value string for omitted/empty
+User. Docker's default user resolution is unchanged. ONBUILD triggers apply to
+child builds and there are no triggers on either side. This does not authorize
+`User: "root"`, `"0"`, null User, empty/nonempty maps or arrays for the other
+three fields, or any changed value outside these seven observations.
+Sources: [OCI image config v1.1.1](https://github.com/opencontainers/image-spec/blob/v1.1.1/config.md),
+[Moby config types v28.5.1](https://github.com/moby/moby/blob/v28.5.1/api/types/container/config.go),
+[Docker config merge](https://github.com/moby/moby/blob/v28.5.1/daemon/commit.go),
+[Go JSON null decoding](https://pkg.go.dev/encoding/json#Unmarshal),
+and [Docker default user](https://docs.docker.com/engine/containers/run/#user).
+These are source/specification proofs, not a claim of a new VPS execution.
+
+Validation checks the actual original image fields before projecting the seven
+candidate fields to absence on a clone. With this profile, every other raw
+Config field and presence is compared strictly as well, so historical
+`imageDefaults` normalization cannot hide an additional absent/null/empty change.
+Only Env ordering is represented as the existing duplicate-free key/value map.
+The existing five explicit Env approvals and Compose-override rejection remain
+independent and unchanged. Inspected images used for runtime checks are original;
+`containerFingerprint`, receipt/currentRecords hashes, HostConfig, mounts,
+networks, volumes and creator checks are not normalized by this profile.
+Without opt-in, existing behavior remains unchanged and these image differences
+continue to fail closed.
+
+Phase 1 evidence protocol v1 remains immutable and its strict BLOCKED result
+remains valid. A separate v2 collector/contract can apply this named profile,
+preserving raw HMAC evidence alongside semantic projections. V2 uses a different
+HMAC domain, carries the profile and labels the old source revision as a base,
+not a claim that this uncommitted patch existed at that revision. It rejects v1
+reports. Use fresh v2 collection with a fresh one-time key after independent
+review; do not change protocol labels, recompute signatures on old reports, or
+rewrite previous evidence to obtain PASS. No offline v1-to-v2 migration is
+implemented. Any future tooling source finalization is separate from the
+unchanged application image build provenance and release archive.
+
+### Image Config numeric parsing
+
+The CLI `image inspect` JSON boundary retains each original number token using
+the native `JSON.parse` reviver's `context.source` until its Config path is known.
+Protected Config numbers must be canonical decimal integers in the inclusive
+range `-9007199254740991` through `9007199254740991`. Validation uses the original
+token and `BigInt` before returning an exactly representable Number to comparison.
+Checking an already rounded Number is insufficient: `1.0000000000000001` can
+otherwise become `1` and hide a change.
+
+Fractions, exponent notation, negative zero and integers outside that range fail
+with `IMAGE_CONFIG_NUMBER_UNSUPPORTED`, even if both images contain the same token
+or the spelling is a mathematically exact alias such as `1.0` or `1e3`. These
+representations require a separate compatibility decision, not normalization.
+Missing native token provenance fails with `IMAGE_CONFIG_NUMBER_SOURCE_REQUIRED`.
+Malformed inspect JSON fails with `IMAGE_CONFIG_JSON` without exposing its contents.
+Nested Config values follow the same policy; numeric-looking strings remain strings.
+
+This check applies with and without the empty-default profile, before image-default
+comparison or any mutation. Numeric handling outside image Config and the other
+Docker/Compose JSON adapters is unchanged. The independent creator-evidence Engine
+reader supplies identity/platform/manifest evidence, not Config comparison input.
+No v1/v2 evidence, HMAC contract, application image or release archive is rewritten.
+Independent source review remains required before separately authorized v2 collection.
+
 ## Private state and locks
 
 Provision outside the checkout, separately from activation:

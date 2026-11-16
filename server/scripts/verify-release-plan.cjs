@@ -25,6 +25,18 @@ const RUNTIME_METADATA_KEYS = {
   backend: ['NODE_VERSION'],
   frontend: ['NGINX_VERSION', 'ACME_VERSION', 'NJS_VERSION', 'NJS_RELEASE'],
 };
+// Opt-in, image-pair-bound representation equivalence; never a generic ignore list.
+const IMAGE_CONFIG_EQUIVALENCE = 'docker-empty-defaults-208edce-7115722-v1';
+const EQUIVALENT_IMAGE_PAIRS = {
+  backend: ['sha256:208edce139700efad7f29710cf0cee9786f72e878845bb2200494f522d5c9086',
+    'sha256:76bb33d0cde8c1a68fa6b586cfea505ee4f7f3586ce06ede33d5639b745870ef'],
+  frontend: ['sha256:7115722c96c3343fceb12a6e2271f99bba85a9611d1b6314432df380b1a7b645',
+    'sha256:4ac784388aace991e88e6ad6a5b4118fe290ad23a77ae4713f4a0eee03c4c89b'],
+};
+const EQUIVALENT_CONFIG_FIELDS = {
+  backend: { Labels: null, OnBuild: null, User: '', Volumes: null },
+  frontend: { OnBuild: null, User: '', Volumes: null },
+};
 class ReleaseError extends Error {
   constructor(code) {
     super(code);
@@ -195,6 +207,7 @@ function validateManifest(m) {
     'schemaVersion',
     ...(Object.hasOwn(m, 'compatibilityProfile') ? ['compatibilityProfile'] : []),
     ...(Object.hasOwn(m, 'runtimeEnvironmentChanges') ? ['runtimeEnvironmentChanges'] : []),
+    ...(Object.hasOwn(m, 'imageConfigEquivalence') ? ['imageConfigEquivalence'] : []),
     'releaseId',
     'sourceRevisions',
     'docker',
@@ -380,6 +393,13 @@ function validateManifest(m) {
   );
   absolute(m.stateDirectory);
   validateRuntimeEnvironmentChanges(m);
+  if (Object.hasOwn(m, 'imageConfigEquivalence')) {
+    check(!m.compatibilityProfile && m.imageConfigEquivalence === IMAGE_CONFIG_EQUIVALENCE &&
+      m.services.length === 2, 'IMAGE_CONFIG_EQUIVALENCE_APPROVAL');
+    for (const [name, pair] of Object.entries(EQUIVALENT_IMAGE_PAIRS))
+      check(m.images[name].previousImageId === pair[0] && m.images[name].imageId === pair[1],
+        'IMAGE_CONFIG_EQUIVALENCE_APPROVAL');
+  }
   return m;
 }
 function validateRuntimeEnvironmentChanges(m) {
@@ -432,7 +452,60 @@ function setEnvironmentState(env, key, state) {
   if (state.present) env[key] = state.value;
   else delete env[key];
 }
-function verifyImageDefaults(m, name, images, service) {
+function parseImageInspect(raw) {
+  // Keep the original numeric token until the Config path is known. A Number
+  // alone is insufficient: 1.0000000000000001 has already rounded to 1.
+  class NumericToken {
+    constructor(value, source) { this.value = value; this.source = source; }
+  }
+  function restore(value, protectedConfig) {
+    if (value instanceof NumericToken) {
+      if (!protectedConfig) return value.value; // Other inspect metadata is unchanged.
+      const token = value.source;
+      check(typeof token === 'string', 'IMAGE_CONFIG_NUMBER_SOURCE_REQUIRED');
+      // Docker Config duration/count fields use decimal integers. Deliberately
+      // refuse fractions, exponents and negative zero, including exact aliases.
+      check(token.length <= 17 && /^(?:0|-?[1-9][0-9]*)$/.test(token),
+        'IMAGE_CONFIG_NUMBER_UNSUPPORTED');
+      const integer = BigInt(token);
+      check(integer >= -9007199254740991n && integer <= 9007199254740991n,
+        'IMAGE_CONFIG_NUMBER_UNSUPPORTED');
+      return Number(integer); // This is the first Config conversion we trust.
+    }
+    if (Array.isArray(value)) return value.map((v) => restore(v, protectedConfig));
+    if (value && typeof value === 'object')
+      return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, restore(v, protectedConfig)]));
+    return value;
+  }
+  try {
+    check(typeof raw === 'string' && Buffer.byteLength(raw, 'utf8') <= 32 * 1024 * 1024,
+      'IMAGE_CONFIG_JSON');
+    const images = JSON.parse(raw, (_key, value, context) => typeof value === 'number' ?
+      new NumericToken(value, context?.source) : value);
+    check(Array.isArray(images), 'IMAGE_CONFIG_JSON');
+    return images.map((image) => {
+      check(image && typeof image === 'object' && !Array.isArray(image), 'IMAGE_CONFIG_JSON');
+      return Object.fromEntries(Object.entries(image).map(([key, value]) =>
+        [key, restore(value, key === 'Config')]));
+    });
+  } catch (error) {
+    if (error instanceof ReleaseError) throw error;
+    throw new ReleaseError('IMAGE_CONFIG_JSON'); // Never expose a raw JSON fragment.
+  }
+}
+function verifyImageDefaults(m, name, originals, service) {
+  const images = m.imageConfigEquivalence ? structuredClone(originals) : originals;
+  if (m.imageConfigEquivalence) {
+    const pair = EQUIVALENT_IMAGE_PAIRS[name];
+    check(images[0].Id === pair[1] && images[1].Id === pair[0], 'IMAGE_CONFIG_EQUIVALENCE_APPROVAL');
+    check(images.every((image) => image.Config && typeof image.Config === 'object' &&
+      !Array.isArray(image.Config)), 'IMAGE_CONFIG_EQUIVALENCE_STATE');
+    for (const [field, value] of Object.entries(EQUIVALENT_CONFIG_FIELDS[name])) {
+      check(!Object.hasOwn(images[1].Config, field) && Object.hasOwn(images[0].Config, field) &&
+        images[0].Config[field] === value, 'IMAGE_CONFIG_EQUIVALENCE_STATE');
+      delete images[0].Config[field];
+    }
+  }
   const candidate = imageDefaults(images[0], service), previous = imageDefaults(images[1], service);
   const approval = m.runtimeEnvironmentChanges?.[name];
   if (approval) {
@@ -447,6 +520,18 @@ function verifyImageDefaults(m, name, images, service) {
       setEnvironmentState(rawCandidate.Env, change.key, change.before);
     }
     equal(rawCandidate, rawPrevious, 'IMAGE_DEFAULT_CONFIG_CHANGE');
+  }
+  if (m.imageConfigEquivalence) {
+    // Preserve all other raw Config fields and presence semantics. The older
+    // imageDefaults normalization must not hide another absent/null/empty change.
+    const exact = images.map((image) => structuredClone(image.Config));
+    for (const config of exact) {
+      check(Array.isArray(config.Env), 'IMAGE_CONFIG_EQUIVALENCE_STATE');
+      config.Env = readEnvironment(config.Env, 'IMAGE_DEFAULT_ENVIRONMENT');
+    }
+    for (const change of approval?.changes || [])
+      setEnvironmentState(exact[0].Env, change.key, change.before);
+    equal(exact[0], exact[1], 'IMAGE_DEFAULT_CONFIG_CHANGE');
   }
   equal(candidate, previous, 'IMAGE_DEFAULT_CONFIG_CHANGE');
 }
@@ -998,7 +1083,7 @@ function createTool(options = {}) {
         [spec.reference, spec.imageId],
         [spec.previousReference, spec.previousImageId],
       ]) {
-        const images = json(m, ['image', 'inspect', reference]);
+        const images = parseImageInspect(docker(m, ['image', 'inspect', reference]));
         check(
           images.length === 1 &&
             images[0].Id === id &&
