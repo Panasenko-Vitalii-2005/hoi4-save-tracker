@@ -10,6 +10,7 @@ const {
   createTool,
   ReleaseError,
   sanitizedEnvironment,
+  hash,
 } = require('./verify-release-plan.cjs');
 const upCalls = (f) => f.calls.filter((c) => c.includes('up'));
 function use(t, services) {
@@ -130,6 +131,151 @@ test('Caddy Basic Auth/header/upstream changes rejected independently', (t) => {
     },
   ])
     rejectsPlan(t, mutate);
+});
+function caddyServer(f) {
+  return f.caddy.apps.http.servers.fixture;
+}
+function feedGuardRoute(f) {
+  f.manifest.security.allowFeedGuardRoute = true;
+  const route = {
+    match: [{ path: ['/feedguard/*'] }],
+    handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: 'feedguard-static:8080' }] }],
+  };
+  caddyServer(f).routes.unshift(route);
+  return route;
+}
+function pinCaddy(f, adapted = f.caddy, active = f.caddy) {
+  f.manifest.security.adaptedConfigSha256 = hash(adapted);
+  f.manifest.security.activeConfigSha256 = hash(active);
+}
+test('Caddy FeedGuard approval accepts the literal path and Caddy handle_path shape', async (t) => {
+  for (const scoped of [false, true]) {
+    await t.test(scoped ? 'host-scoped handle_path' : 'direct path matcher', (t) => {
+      const f = use(t, ['backend', 'frontend']);
+      const route = feedGuardRoute(f);
+      const server = caddyServer(f);
+      const [backend, frontend] = server.routes[1].handle;
+      server.routes = [
+        { match: [{ path: ['/api/*'] }], handle: [backend] },
+        route,
+        { handle: [frontend] },
+      ];
+      if (scoped) {
+        route.handle = [{
+          handler: 'subroute',
+          routes: [
+            { handle: [{ handler: 'rewrite', strip_path_prefix: '/feedguard' }] },
+            { handle: route.handle },
+          ],
+        }];
+        server.routes = [{
+          terminal: true,
+          match: [{ host: ['private.example'] }],
+          handle: [{ handler: 'subroute', routes: server.routes }],
+        }];
+      }
+      pinCaddy(f);
+      assert.deepEqual(f.tool.plan(f.manifest).changes, ['backend', 'frontend']);
+      assert.equal(upCalls(f).length, 0);
+      assert.deepEqual(fs.readdirSync(f.manifest.stateDirectory), []);
+    });
+  }
+});
+test('Caddy FeedGuard schema requires explicit boolean approval', async (t) => {
+  for (const value of [false, null, 'true', { path: '/feedguard/*' }]) {
+    await t.test(JSON.stringify(value), (t) => {
+      rejectsPlan(t, (f) => {
+        f.manifest.security.allowFeedGuardRoute = value;
+      }, 'CADDY_FEEDGUARD_APPROVAL');
+    });
+  }
+});
+for (const [name, mutate, code] of [
+  ['absent approval', (f) => { delete f.manifest.security.allowFeedGuardRoute; }, 'CADDY_UPSTREAM'],
+  ['approved upstream missing', (f) => caddyServer(f).routes.shift(), 'CADDY_UPSTREAM'],
+  ['unknown upstream', (_, r) => { r.handle[0].upstreams[0].dial = 'other:8080'; }, 'CADDY_UPSTREAM'],
+  ['duplicate upstream', (f, r) => caddyServer(f).routes.push(structuredClone(r)), 'CADDY_UPSTREAM'],
+  ['mixed upstream pool', (f, r) => {
+    r.handle[0].upstreams.push(caddyServer(f).routes[1].handle.pop().upstreams[0]);
+  }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['catch-all', (_, r) => { delete r.match; }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['different path', (_, r) => { r.match[0].path = ['/api/*']; }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['wider prefix', (_, r) => { r.match[0].path = ['/feedguard*']; }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['second path in set', (_, r) => r.match[0].path.push('/*'), 'CADDY_FEEDGUARD_ROUTE'],
+  ['alternative matcher set', (_, r) => r.match.push({ host: ['private.example'] }), 'CADDY_FEEDGUARD_ROUTE'],
+  ['capitalized matcher field', (_, r) => { r.Match = [{}]; }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['regexp instead of path', (_, r) => { r.match = [{ path_regexp: { pattern: '.*' } }]; }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['error-route nesting', (f, r) => {
+    const s = caddyServer(f);
+    s.routes.shift();
+    s.errors = { routes: [r] };
+  }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['unrelated JSON nesting', (f, r) => {
+    caddyServer(f).routes.shift();
+    f.caddy.unrelated = { routes: [r] };
+  }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['earlier rewrite into approved path', (f) => {
+    caddyServer(f).routes.unshift({ handle: [{ handler: 'rewrite', uri: '/feedguard/forced' }] });
+  }, 'CADDY_FEEDGUARD_HANDLER'],
+  ['named route invocation', (f) => {
+    caddyServer(f).routes.unshift({ handle: [{ handler: 'invoke', name: 'other' }] });
+  }, 'CADDY_FEEDGUARD_HANDLER'],
+  ['unexpected scoped rewrite', (_, r) => {
+    r.handle.unshift({ handler: 'rewrite', strip_path_prefix: '/other' });
+  }, 'CADDY_FEEDGUARD_ROUTE'],
+  ['dynamic upstream in HoI4 proxy', (f) => {
+    caddyServer(f).routes[1].handle[0].dynamic_upstreams = { source: 'a', name: 'feedguard-static' };
+  }, 'CADDY_PROXY_POLICY'],
+  ['authentication handler', (f) => {
+    caddyServer(f).routes[1].handle.unshift({ handler: 'authentication' });
+  }, 'BASIC_AUTH_POLICY_CHANGE'],
+  ['trusted proxy override', (f) => {
+    caddyServer(f).trusted_proxies = { source: 'static', ranges: ['0.0.0.0/0'] };
+  }, 'CADDY_PROXY_POLICY'],
+  ['proxy header override', (_, r) => { r.handle[0].headers = {}; }, 'CADDY_HEADER_POLICY'],
+]) {
+  test(`Caddy FeedGuard blocks ${name} even with matching fingerprints`, (t) => {
+    rejectsPlan(t, (f) => {
+      const route = feedGuardRoute(f);
+      mutate(f, route);
+      pinCaddy(f);
+    }, code);
+  });
+}
+test('Caddy FeedGuard checks the adapted and active route policies independently', async (t) => {
+  for (const invalid of ['adapted', 'active']) {
+    await t.test(invalid, (t) => {
+      const f = use(t);
+      feedGuardRoute(f);
+      const changed = structuredClone(f.caddy);
+      changed.apps.http.servers.fixture.routes[0].match = [];
+      const adapted = invalid === 'adapted' ? changed : f.caddy;
+      const active = invalid === 'active' ? changed : f.caddy;
+      pinCaddy(f, adapted, active);
+      const tool = createTool({
+        docker: (m, args, ...rest) => args[0] === 'exec'
+          ? JSON.stringify(args[2] === 'caddy' ? adapted : active)
+          : f.docker(m, args, ...rest),
+      });
+      assert.throws(() => tool.plan(f.manifest), { message: 'CADDY_FEEDGUARD_ROUTE' });
+      assert.equal(upCalls(f).length, 0);
+    });
+  }
+});
+test('Caddy FeedGuard approval keeps the full Caddy fingerprints pinned', (t) => {
+  rejectsPlan(t, (f) => {
+    feedGuardRoute(f);
+    pinCaddy(f);
+    caddyServer(f).routes[1].match = [{ path: ['/changed-hoi4-path/*'] }];
+  }, 'CADDY_CONFIG_DRIFT');
+});
+test('Caddy FeedGuard approval cannot change the edge service', (t) => {
+  rejectsPlan(t, (f) => {
+    feedGuardRoute(f);
+    pinCaddy(f);
+    f.after.services.edge.image = 'unexpected-edge:latest';
+    f.refresh();
+  }, 'UNAUTHORIZED_CONFIG_CHANGE');
 });
 test('missing image and wrong image ID block plan; mutable refs forbidden', (t) => {
   rejectsPlan(t, (f) => {

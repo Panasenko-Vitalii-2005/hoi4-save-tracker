@@ -21,6 +21,8 @@ const ROLES = ['base', 'privateAlpha', 'releaseBase', 'releaseImages', 'proxy'];
 const ID = /^sha256:[a-f0-9]{64}$/;
 const HEX = /^[a-f0-9]{64}$/;
 const REF = /^[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
+const FEEDGUARD_PATH = '/feedguard/*';
+const FEEDGUARD_UPSTREAM = 'feedguard-static:8080';
 const RUNTIME_METADATA_KEYS = {
   backend: ['NODE_VERSION'],
   frontend: ['NGINX_VERSION', 'ACME_VERSION', 'NJS_VERSION', 'NJS_RELEASE'],
@@ -355,6 +357,7 @@ function validateManifest(m) {
       'INFRASTRUCTURE_FINGERPRINT',
     );
   }
+  const feedGuardApproval = Object.hasOwn(m.security ?? {}, 'allowFeedGuardRoute');
   keys(m.security, [
     'edgeIpv4',
     'subnet',
@@ -363,8 +366,12 @@ function validateManifest(m) {
     'caddyFile',
     'adaptedConfigSha256',
     'activeConfigSha256',
+    ...(feedGuardApproval ? ['allowFeedGuardRoute'] : []),
   ]);
   check(m.security.basicAuth === false, 'BASIC_AUTH_POLICY_CHANGE');
+  if (feedGuardApproval)
+    check(m.security.allowFeedGuardRoute === true && !m.compatibilityProfile,
+      'CADDY_FEEDGUARD_APPROVAL');
   keys(m.security.caddyFile, ['path', 'sha256']);
   absolute(m.security.caddyFile.path);
   for (const h of [
@@ -712,8 +719,60 @@ function networkFingerprint(n) {
 function volumeFingerprint(v) {
   return hash(v);
 }
-function caddyPolicy(config) {
+function staticProxy(dial) {
+  return { handler: 'reverse_proxy', upstreams: [{ dial }] };
+}
+function feedGuardRouteHandlers(config) {
+  const approved = new Set();
+  const code = 'CADDY_FEEDGUARD_ROUTE';
+  // Follow Caddy's normal request route lists. Error routes, named routes,
+  // response handlers, and arbitrary JSON nesting cannot establish the fence.
+  function visitRoutes(routes = []) {
+    check(Array.isArray(routes), code);
+    for (const route of routes) {
+      check(route && typeof route === 'object' && !Array.isArray(route) &&
+        Object.keys(route).every((k) => ['match', 'handle', 'group', 'terminal'].includes(k)), code);
+      const { match = [], handle = [] } = route;
+      check(Array.isArray(match) && Array.isArray(handle), code);
+      for (const matcher of match) {
+        check(matcher && typeof matcher === 'object' && !Array.isArray(matcher) &&
+          Object.keys(matcher).every((k) => k === 'host' || k === 'path'), code);
+      }
+      // Matcher sets are ORed. Require a single set with the literal path;
+      // a host matcher in that same set can only narrow it.
+      if (match.length !== 1 || hash(match[0].path ?? []) !== hash([FEEDGUARD_PATH])) {
+        for (const h of handle)
+          if (h?.handler === 'subroute') visitRoutes(h.routes);
+        continue;
+      }
+      check(approved.size === 0, code);
+      let chain = handle;
+      if (handle.length === 1 && handle[0]?.handler === 'subroute') {
+        const subroute = handle[0];
+        keys(subroute, ['handler', 'routes'], code);
+        check(Array.isArray(subroute.routes), code);
+        chain = subroute.routes.flatMap((route) => {
+          keys(route, ['handle'], code);
+          check(Array.isArray(route.handle), code);
+          return route.handle;
+        });
+      }
+      check(chain.length === 1 || chain.length === 2, code);
+      equal(chain.at(-1) ?? null, staticProxy(FEEDGUARD_UPSTREAM), code);
+      if (chain.length === 2)
+        equal(chain[0] ?? null, { handler: 'rewrite', strip_path_prefix: '/feedguard' }, code);
+      for (const h of chain) approved.add(h);
+    }
+  }
+  for (const server of Object.values(config?.apps?.http?.servers ?? {}))
+    visitRoutes(server.routes);
+  check(approved.size > 0, code);
+  return approved;
+}
+function caddyPolicy(config, feedGuardApproved = false) {
+  const allowFeedGuardRoute = feedGuardApproved === true;
   const upstreams = [];
+  const handlers = [];
   function visit(v) {
     if (!v || typeof v !== 'object') return;
     if (!Array.isArray(v)) {
@@ -725,6 +784,7 @@ function caddyPolicy(config) {
         !Object.keys(v).some((k) => k.startsWith('trusted_prox')),
         'CADDY_PROXY_POLICY',
       );
+      if (allowFeedGuardRoute && Object.hasOwn(v, 'handler')) handlers.push(v);
       if (v.handler === 'reverse_proxy') {
         check(!v.headers, 'CADDY_HEADER_POLICY');
         for (const u of v.upstreams || []) upstreams.push(u.dial);
@@ -733,11 +793,28 @@ function caddyPolicy(config) {
     for (const x of Object.values(v)) visit(x);
   }
   visit(config);
+  const expected = ['backend-proxy:3001', 'frontend:80'];
+  if (allowFeedGuardRoute) expected.push(FEEDGUARD_UPSTREAM);
   equal(
     upstreams.sort(),
-    ['backend-proxy:3001', 'frontend:80'],
+    expected.sort(),
     'CADDY_UPSTREAM',
   );
+  if (!allowFeedGuardRoute) return;
+  const approved = feedGuardRouteHandlers(config);
+  for (const h of handlers) {
+    // No other handler may rewrite a request into the approved path. Proxies
+    // must use plain static dials, with no dynamic sources or custom transport.
+    if (approved.has(h)) continue;
+    if (h.handler === 'reverse_proxy')
+      equal(h, staticProxy(h.upstreams?.[0]?.dial), 'CADDY_PROXY_POLICY');
+    else if (h.handler === 'subroute')
+      check(Object.keys(h).every((k) => ['handler', 'routes', 'errors'].includes(k)),
+        'CADDY_FEEDGUARD_HANDLER');
+    else
+      check(['static_response', 'headers', 'encode'].includes(h.handler),
+        'CADDY_FEEDGUARD_HANDLER');
+  }
 }
 function imageDefaults(image, service) {
   const config = structuredClone(image.Config || {});
@@ -1314,8 +1391,8 @@ function createTool(options = {}) {
       'cat',
       '/config/caddy/autosave.json',
     ]);
-    caddyPolicy(adapted);
-    caddyPolicy(active);
+    caddyPolicy(adapted, m.security.allowFeedGuardRoute);
+    caddyPolicy(active, m.security.allowFeedGuardRoute);
     check(
       hash(adapted) === m.security.adaptedConfigSha256 &&
         hash(active) === m.security.activeConfigSha256,

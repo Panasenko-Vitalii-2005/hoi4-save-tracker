@@ -93,6 +93,57 @@ edge using `caddy adapt` and its autosave JSON; they never reload it.
 Unknown evidence means do not approve. Configuration fingerprints include
 secret-bearing configuration only as hashes; still keep the manifest private.
 
+### Existing FeedGuard route
+
+For a shared edge already serving FeedGuard, a reviewed schema-version-1 manifest
+may set `security.allowFeedGuardRoute` to `true`. Omit it for the original
+two-upstream policy. The opt-in is unavailable to the recovery compatibility
+profile. It approves one existing static `feedguard-static:8080` proxy with a
+single matcher set whose path list is exactly `["/feedguard/*"]`. An optional
+host matcher in that set narrows access. Caddy applies its native path
+normalization and case matching. A standard `handle_path` prefix strip is
+accepted inside the matched route before the proxy.
+
+Both adapted Caddy JSON and the edge autosave must pass the route policy and
+match their independently recorded hashes. The opt-in requires plain static
+proxies and supported host/path routing. Alternate match sets, broader paths,
+dynamic upstreams, rewriters outside the FeedGuard route, and FeedGuard proxies
+under error or response handlers are refused. Basic Auth, trusted proxy and
+reverse-proxy header checks still apply to the full configuration.
+
+1. Review and finalize the verifier change before building a new toolchain.
+   Record the reviewed operations revision, the new verifier SHA-256 and the
+   exact six script hashes and Node executable SHA-256. Use the authenticated
+   installed bytes for unchanged dependencies, including the pinned
+   `verify-trusted-proxy-compose.cjs`, or separately review replacement bytes.
+   The scripts are `verify-release-plan.cjs`, `release-runtime.cjs`,
+   `release-image-identity.cjs`, `release-compose-compatibility.cjs`,
+   `release-docker-process.cjs` and `verify-trusted-proxy-compose.cjs`.
+2. After separate authorization, stage those pinned bytes in a new,
+   nonexisting root-owned toolchain directory outside the checkout. Use private
+   `0700` directories, a `0500` Node executable, `0400` scripts and an empty
+   root-controlled Docker configuration directory. Verify ownership, mode,
+   canonical paths and single-link files, then run `sha256sum --strict --check`
+   against the independently recorded pins from the destination. Stop on any
+   mismatch. Retain the existing toolchain and trusted execution chain.
+3. Obtain a new read-only snapshot outside the backup window. Review the
+   current Caddyfile, route structure and proxy policy without logging full
+   configs or secrets. Use `caddyPolicy(config, true)` from the new toolchain
+   on both Caddy JSON models for the explicitly approved FeedGuard capture.
+   Confirm the HoI4 routes still match the authenticated
+   baseline and the only intended addition is the scoped FeedGuard route.
+   Recheck all protected Compose inputs and effective model hashes, current
+   container records and infrastructure, image availability, both lock
+   identities, receipts and the sibling fence. Preserve the existing state
+   paths and stop on drift or unresolved release state.
+4. Assemble a new protected manifest with those fresh values and the existing
+   reviewed image and migration decisions. Record the reviewed verifier
+   revision in `sourceRevisions.operations`. Set `security.allowFeedGuardRoute`
+   to `true` and record the freshly verified `caddyFile.sha256`,
+   `adaptedConfigSha256` and `activeConfigSha256`. Validate against the pinned
+   verifier. Use the new toolchain for a separately authorized preflight.
+   This opt-in leaves the edge and FeedGuard outside the image-only release.
+
 ### Baseline must describe live runtime, not only approved files
 
 For every authorized application service, planning and rollback compare the
