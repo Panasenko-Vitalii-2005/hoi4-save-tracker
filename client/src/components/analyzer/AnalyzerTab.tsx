@@ -3,8 +3,10 @@ import React, {
   useState,
   useMemo,
   useEffect,
+  useLayoutEffect,
   useEffectEvent,
   useCallback,
+  useId,
   useRef,
 } from "react";
 import type { AnalyzeResult, CountryStats, RecentAnalysis } from "@/types";
@@ -120,6 +122,17 @@ function formatOverviewNumber(value: number | null | undefined): string {
 
 type SortCol = keyof CountryStats;
 type AnalysisView = AnalysisSection | "economy" | "country-comparison";
+
+const ANALYZER_TABS = [
+  ["overview", "analysis.sections.overview"],
+  ["country-comparison", "countryComparison.tab"],
+  ["war-casualties", "analysis.sections.warCasualties"],
+  ["naval-losses", "analysis.sections.navalLosses"],
+  ["stockpile", "analysis.sections.stockpile"],
+  ["economy", "economy.title"],
+  ["production", "analysis.sections.production"],
+  ["land-forces", "analysis.sections.landForces"],
+] as const satisfies ReadonlyArray<readonly [AnalysisView, string]>;
 
 const ANALYZER_VIEW_KEY: Record<AnalysisSection, string> = {
   overview: "overview",
@@ -439,7 +452,7 @@ export function AnalyzerTab({
   const { t } = useAppTranslation();
   const readOnly = readOnlyResult !== undefined;
   const accountId = useAuthenticatedAccountId();
-  const BASE = usePlotTheme();
+  const BASE = { ...usePlotTheme(), autosize: true };
   const [status, setStatus] = useState<{
     type: "idle" | "loading" | "ok" | "error" | "busy" | "warning";
     msg: string;
@@ -511,6 +524,8 @@ export function AnalyzerTab({
   >(undefined);
   const [analysisView, setAnalysisView] =
     useState<AnalysisView>("overview");
+  const viewId = useId();
+  const viewTabListRef = useRef<HTMLDivElement>(null);
   const [economyCountryTag, setEconomyCountryTag] = useState<string | null>(null);
   const [productionCountryTag, setProductionCountryTag] = useState<
     string | null
@@ -524,6 +539,43 @@ export function AnalyzerTab({
   const [landForcesDivisionKey, setLandForcesDivisionKey] = useState<
     string | null
   >(null);
+
+  const tabId = (view: AnalysisView) => `${viewId}-tab-${view}`;
+  const panelId = (view: AnalysisView) => `${viewId}-panel-${view}`;
+
+  const handleViewTabKey = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    let next: number;
+    switch (event.key) {
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = ANALYZER_TABS.length - 1;
+        break;
+      case "ArrowLeft":
+      case "ArrowRight": {
+        const rtl = getComputedStyle(event.currentTarget).direction === "rtl";
+        const step = (event.key === "ArrowRight") !== rtl ? 1 : -1;
+        next = (index + step + ANALYZER_TABS.length) % ANALYZER_TABS.length;
+        break;
+      }
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.currentTarget.ownerDocument.getElementById(tabId(ANALYZER_TABS[next][0]))?.focus();
+  };
+
+  useLayoutEffect(() => {
+    const tabList = viewTabListRef.current;
+    if (!tabList) return;
+    const focused = tabList.ownerDocument.activeElement;
+    // A newly loaded result can change selection while a tab still has focus.
+    if (focused?.parentElement === tabList && focused.matches('[role="tab"][aria-selected="false"]')) {
+      tabList.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }
+  }, [analysisView]);
 
   useEffect(() => {
     const hash = resultSource.analysisHash;
@@ -1302,76 +1354,53 @@ export function AnalyzerTab({
         <>
           {persistenceNotice}
           <div
+            ref={viewTabListRef}
             className="tab-bar analyzer-view-tabs"
             role="tablist"
             aria-label={t("analysis.viewsLabel")}
           >
-            <button
-              className={`tab-btn${analysisView === "overview" ? " active" : ""}`}
-              onClick={() => setAnalysisView("overview")}
-              role="tab"
-              aria-selected={analysisView === "overview"}
-            >
-              {t("analysis.sections.overview")}
-            </button>
-            <button
-              className={`tab-btn${analysisView === "country-comparison" ? " active" : ""}`}
-              onClick={() => setAnalysisView("country-comparison")}
-              role="tab"
-              aria-selected={analysisView === "country-comparison"}
-            >
-              {t("countryComparison.tab")}
-            </button>
-            <button
-              className={`tab-btn${analysisView === "war-casualties" ? " active" : ""}`}
-              onClick={() => setAnalysisView("war-casualties")}
-              role="tab"
-              aria-selected={analysisView === "war-casualties"}
-            >
-              {t("analysis.sections.warCasualties")}
-            </button>
-            <button
-              className={`tab-btn${analysisView === "naval-losses" ? " active" : ""}`}
-              onClick={() => setAnalysisView("naval-losses")}
-              role="tab"
-              aria-selected={analysisView === "naval-losses"}
-            >
-              {t("analysis.sections.navalLosses")}
-            </button>
-            <button
-              className={`tab-btn${analysisView === "stockpile" ? " active" : ""}`}
-              onClick={() => setAnalysisView("stockpile")}
-              role="tab"
-              aria-selected={analysisView === "stockpile"}
-            >
-              {t("analysis.sections.stockpile")}
-            </button>
-            <button
-              className={`tab-btn${analysisView === "economy" ? " active" : ""}`}
-              onClick={() => setAnalysisView("economy")}
-              role="tab"
-              aria-selected={analysisView === "economy"}
-            >
-              {t("economy.title")}
-            </button>
-            <button
-              className={`tab-btn${analysisView === "production" ? " active" : ""}`}
-              onClick={() => setAnalysisView("production")}
-              role="tab"
-              aria-selected={analysisView === "production"}
-            >
-              {t("analysis.sections.production")}
-            </button>
-            <button
-              className={`tab-btn${analysisView === "land-forces" ? " active" : ""}`}
-              onClick={() => setAnalysisView("land-forces")}
-              role="tab"
-              aria-selected={analysisView === "land-forces"}
-            >
-              {t("analysis.sections.landForces")}
-            </button>
+            {ANALYZER_TABS.map(([view, label], index) => {
+              const selected = analysisView === view;
+              return (
+                <button
+                  key={view}
+                  id={tabId(view)}
+                  type="button"
+                  className={`tab-btn${selected ? " active" : ""}`}
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls={panelId(view)}
+                  tabIndex={selected ? 0 : -1}
+                  onFocus={() => setAnalysisView(view)}
+                  onClick={(event) => {
+                    event.currentTarget.focus();
+                    setAnalysisView(view);
+                  }}
+                  onKeyDown={(event) => handleViewTabKey(event, index)}
+                >
+                  {t(label)}
+                </button>
+              );
+            })}
           </div>
 
+          {ANALYZER_TABS.filter(([view]) => view !== analysisView).map(([view]) => (
+            <div key={view} id={panelId(view)} role="tabpanel" aria-labelledby={tabId(view)} hidden />
+          ))}
+        </>
+      )}
+
+      {/* Keep one content subtree for the active panel and the shared comparison tools. */}
+      {(result || comparisonVisible) && (
+        <div
+          className="analyzer-view-panel"
+          id={result ? panelId(analysisView) : undefined}
+          role={result ? "tabpanel" : undefined}
+          aria-labelledby={result ? tabId(analysisView) : undefined}
+          tabIndex={result ? 0 : undefined}
+        >
+          {result && (
+          <>
           <AnalyzerViewContext
             view={analysisView}
             gameDate={result.game_date}
@@ -1508,7 +1537,8 @@ export function AnalyzerTab({
                     },
                   }}
                   config={{ responsive: true, displaylogo: false }}
-                  style={{ width: "100%", minHeight: 520 }}
+                  className="analyzer-overview-plot"
+                  style={{ minHeight: 520 }}
                 />
               </Suspense>
             </section>
@@ -1564,7 +1594,8 @@ export function AnalyzerTab({
                     },
                   }}
                   config={{ responsive: true, displaylogo: false }}
-                  style={{ width: "100%", minHeight: 520 }}
+                  className="analyzer-overview-plot"
+                  style={{ minHeight: 520 }}
                 />
               </Suspense>
             </section>
@@ -1637,7 +1668,8 @@ export function AnalyzerTab({
                   },
                 }}
                 config={{ responsive: true, displaylogo: false }}
-                style={{ width: "100%", minHeight: 360 }}
+                className="analyzer-overview-plot"
+                style={{ minHeight: 360 }}
               />
             </Suspense>
           </section>
@@ -1650,11 +1682,8 @@ export function AnalyzerTab({
                 {t("analysis.overview.thematicLeaders")}
               </div>
             </div>
-            <div
-              className="analyzer-charts-row"
-              style={{ gap: 14, flexWrap: "wrap" }}
-            >
-              <section className="panel analyzer-chart-panel" style={{ flex: 1, minWidth: 280 }}>
+            <div className="analyzer-charts-row analyzer-thematic-charts">
+              <section className="panel analyzer-chart-panel">
                 <div className="panel-head">
                   <h3>{t("analysis.overview.industry")}</h3>
                   <div className="micro-copy">{t("analysis.overview.topFactories")}</div>
@@ -1699,12 +1728,13 @@ export function AnalyzerTab({
                       },
                     }}
                     config={{ responsive: true, displaylogo: false }}
-                    style={{ width: "100%", minHeight: 260 }}
+                    className="analyzer-overview-plot"
+                    style={{ minHeight: 260 }}
                   />
                 </Suspense>
               </section>
 
-              <section className="panel analyzer-chart-panel" style={{ flex: 1, minWidth: 280 }}>
+              <section className="panel analyzer-chart-panel">
                 <div className="panel-head">
                   <h3>{t("analysis.overview.navy")}</h3>
                   <div className="micro-copy">{t("analysis.overview.topShips")}</div>
@@ -1740,12 +1770,13 @@ export function AnalyzerTab({
                       },
                     }}
                     config={{ responsive: true, displaylogo: false }}
-                    style={{ width: "100%", minHeight: 260 }}
+                    className="analyzer-overview-plot"
+                    style={{ minHeight: 260 }}
                   />
                 </Suspense>
               </section>
 
-              <section className="panel analyzer-chart-panel" style={{ flex: 1, minWidth: 280 }}>
+              <section className="panel analyzer-chart-panel">
                 <div className="panel-head">
                   <h3>{t("analysis.overview.air")}</h3>
                   <div className="micro-copy">{t("analysis.overview.topAircraft")}</div>
@@ -1781,12 +1812,13 @@ export function AnalyzerTab({
                       },
                     }}
                     config={{ responsive: true, displaylogo: false }}
-                    style={{ width: "100%", minHeight: 260 }}
+                    className="analyzer-overview-plot"
+                    style={{ minHeight: 260 }}
                   />
                 </Suspense>
               </section>
 
-              <section className="panel analyzer-chart-panel" style={{ flex: 1, minWidth: 280 }}>
+              <section className="panel analyzer-chart-panel">
                 <div className="panel-head">
                   <h3>{t("analysis.overview.deployedManpower")}</h3>
                   <div className="micro-copy">{t("analysis.overview.topDeployedManpower")}</div>
@@ -1826,12 +1858,13 @@ export function AnalyzerTab({
                       },
                     }}
                     config={{ responsive: true, displaylogo: false }}
-                    style={{ width: "100%", minHeight: 260 }}
+                    className="analyzer-overview-plot"
+                    style={{ minHeight: 260 }}
                   />
                 </Suspense>
               </section>
 
-              <section className="panel analyzer-chart-panel" style={{ flex: 1, minWidth: 280 }}>
+              <section className="panel analyzer-chart-panel">
                 <div className="panel-head">
                   <h3>{t("analysis.overview.equipment")}</h3>
                   <div className="micro-copy">{t("analysis.overview.equipmentCountries")}</div>
@@ -1867,7 +1900,8 @@ export function AnalyzerTab({
                       },
                     }}
                     config={{ responsive: true, displaylogo: false }}
-                    style={{ width: "100%", minHeight: 260 }}
+                    className="analyzer-overview-plot"
+                    style={{ minHeight: 260 }}
                   />
                 </Suspense>
               </section>
@@ -1949,6 +1983,7 @@ export function AnalyzerTab({
                       },
                     }}
                     config={{ responsive: true, displaylogo: false }}
+                    className="analyzer-overview-plot"
                     style={{ flex: 2, minHeight: 440 }}
                   />
                 </Suspense>
@@ -1993,41 +2028,41 @@ export function AnalyzerTab({
                       },
                     }}
                     config={{ responsive: true, displaylogo: false }}
+                    className="analyzer-overview-plot"
                     style={{ flex: 1, minHeight: 440 }}
                   />
                 </Suspense>
               </div>
             </section>
           )}
-
             </>
           )}
-        </>
-      )}
+          </>
+          )}
 
-      {!readOnly && comparisonState && (
-        <div ref={comparisonStartRef} tabIndex={comparisonNavigation ? -1 : undefined}>
-          <AnalysisComparison
-            key={comparisonNavigation?.request}
-            initialPair={comparisonNavigation ?? undefined}
-            items={comparisonState.items}
-            busy={historyRefreshPending || comparisonState.busy}
-            optionsLoading={historyRefreshPending || comparisonState.optionsLoading}
-            optionsUnavailable={!historyRefreshPending && comparisonState.optionsUnavailable}
-            onUnavailable={comparisonState.retryOptions}
-            onRetryOptions={comparisonState.retryOptions}
-            onAnalyzeSave={() =>
-              document
-                .querySelector<HTMLInputElement>(
-                  '#analyze-one-save input[type="file"]',
-                )
-                ?.click()
-            }
-          />
-        </div>
-      )}
+          {!readOnly && comparisonState && (
+            <div ref={comparisonStartRef} tabIndex={comparisonNavigation ? -1 : undefined}>
+              <AnalysisComparison
+                key={comparisonNavigation?.request}
+                initialPair={comparisonNavigation ?? undefined}
+                items={comparisonState.items}
+                busy={historyRefreshPending || comparisonState.busy}
+                optionsLoading={historyRefreshPending || comparisonState.optionsLoading}
+                optionsUnavailable={!historyRefreshPending && comparisonState.optionsUnavailable}
+                onUnavailable={comparisonState.retryOptions}
+                onRetryOptions={comparisonState.retryOptions}
+                onAnalyzeSave={() =>
+                  document
+                    .querySelector<HTMLInputElement>(
+                      '#analyze-one-save input[type="file"]',
+                    )
+                    ?.click()
+                }
+              />
+            </div>
+          )}
 
-      {result && analysisView === "overview" && (
+          {result && analysisView === "overview" && (
           <section className="panel" style={{ marginTop: 18 }}>
             <div className="panel-head analyzer-country-table-head">
               <h2>{t("analysis.overview.allCountries")}</h2>
@@ -2103,6 +2138,8 @@ export function AnalyzerTab({
               </table>
             </div>
           </section>
+          )}
+        </div>
       )}
     </div>
   );

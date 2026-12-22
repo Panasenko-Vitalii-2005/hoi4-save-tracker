@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useModalFocus } from "@/hooks/useModalFocus";
 import { formatCountryDisplayName } from "@/lib/countryNames";
 import { apiFetch, EXPECTED_STORAGE_ACCOUNT_HEADER, STORAGE_ACCOUNT_BOUND_HEADER } from "@/lib/api-client";
 import { useAuthenticatedAccountId } from "../auth/authenticated-account";
@@ -131,52 +132,41 @@ function StorageConfirmationDialog({
   action,
   busy,
   error,
+  trigger,
+  fallback,
   onCancel,
   onConfirm,
 }: {
   action: CleanupAction;
   busy: boolean;
   error: string;
+  trigger: RefObject<HTMLButtonElement | null>;
+  fallback: RefObject<HTMLElement | null>;
   onCancel: () => void;
   onConfirm: (includePinned: boolean) => void;
 }) {
   const { t } = useAppTranslation();
   const [acknowledgedPins, setAcknowledgedPins] = useState(false);
   const cancel = useRef<HTMLButtonElement>(null);
+  const modal = useModalFocus({ initialFocus: cancel, trigger, fallback, busy, onDismiss: onCancel });
   const campaign = action.kind === "campaign" ? action.preview : null;
   const { shareStatusReliable, analysisCount: count, sharedAnalysisCount: shared } = action.preview;
   const pinned = campaign?.pinnedAnalysisCount ?? 0;
 
-  useEffect(() => {
-    const previousFocus =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    cancel.current?.focus();
-    return () => {
-      if (previousFocus?.isConnected) previousFocus.focus();
-    };
-  }, []);
-
-  useEffect(() => {
-    const close = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onCancel();
-    };
-    window.addEventListener("keydown", close);
-    return () => window.removeEventListener("keydown", close);
-  }, [busy, onCancel]);
-
   return (
-    <div className="share-dialog-backdrop" role="presentation">
-      <section
-        className="panel storage-confirm-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="storage-confirm-title"
-        aria-describedby="storage-confirm-description"
-        aria-busy={busy}
-      >
-        <h2 id="storage-confirm-title">
+    <dialog
+      ref={modal.dialogRef}
+      className="share-dialog-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="storage-confirm-title"
+      aria-describedby="storage-confirm-description"
+      aria-busy={busy}
+      onKeyDown={modal.onKeyDown}
+      onCancel={modal.onCancel}
+    >
+      <section className="panel storage-confirm-dialog">
+        <h2 ref={modal.titleRef} id="storage-confirm-title" tabIndex={-1}>
           {action.kind === "campaign"
             ? t("storage.confirmCampaign")
             : t("storage.confirmUnpinned")}
@@ -213,6 +203,7 @@ function StorageConfirmationDialog({
             <input
               type="checkbox"
               checked={acknowledgedPins}
+              disabled={busy}
               onChange={(event) => setAcknowledgedPins(event.target.checked)}
             />
             <span>
@@ -246,7 +237,7 @@ function StorageConfirmationDialog({
           </button>
         </div>
       </section>
-    </div>
+    </dialog>
   );
 }
 
@@ -282,6 +273,8 @@ function AccountStorage({
   const [actionError, setActionError] = useState("");
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
+  const confirmationTrigger = useRef<HTMLButtonElement>(null);
+  const storageSummary = useRef<HTMLElement>(null);
   const lifecycle = useRef<AbortController | null>(null);
   const finishMutation = useRef<(() => void) | null>(null);
 
@@ -390,7 +383,7 @@ function AccountStorage({
     }
   };
 
-  const previewDeletion = async (campaignId?: string) => {
+  const previewDeletion = async (trigger: HTMLButtonElement, campaignId?: string) => {
     const signal = lifecycle.current?.signal;
     if (!signal || signal.aborted || previewLoading || busy) return;
     setPreviewLoading(true);
@@ -412,6 +405,7 @@ function AccountStorage({
         return;
       }
       setActionError("");
+      confirmationTrigger.current = trigger;
       if (campaignId) {
         if (!validCampaignPreview(value, campaignId)) throw new Error("Invalid campaign preview");
         setAction({ kind: "campaign", preview: value });
@@ -442,7 +436,7 @@ function AccountStorage({
     <section className="analyzer-storage" aria-label={t("storage.title")}>
       <div className="analyzer-storage-summary">
         <div>
-          <strong>{t("storage.title")}</strong>
+          <strong ref={storageSummary} tabIndex={-1}>{t("storage.title")}</strong>
           {status ? (
             <span>
               {!loading && !loadError && storedCount !== undefined && (
@@ -522,7 +516,7 @@ function AccountStorage({
                 {selected && (
                   <button
                     className="button button-secondary analyzer-storage-destructive"
-                    onClick={() => void previewDeletion(selected)}
+                    onClick={(event) => void previewDeletion(event.currentTarget, selected)}
                     disabled={disabled || busy}
                     aria-disabled={previewLoading || undefined}
                   >
@@ -532,7 +526,7 @@ function AccountStorage({
                 {canPreviewUnpinned && (
                   <button
                     className="button button-secondary analyzer-storage-destructive"
-                    onClick={() => void previewDeletion()}
+                    onClick={(event) => void previewDeletion(event.currentTarget)}
                     disabled={disabled || busy}
                     aria-disabled={previewLoading || undefined}
                   >
@@ -552,6 +546,8 @@ function AccountStorage({
           action={action}
           busy={busy}
           error={actionError ? t(actionError) : ""}
+          trigger={confirmationTrigger}
+          fallback={storageSummary}
           onCancel={() => {
             if (!busy) {
               setAction(null);

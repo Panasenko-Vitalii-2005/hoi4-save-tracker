@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, type CSSProperties } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -8,8 +8,21 @@ import { i18n } from "@/i18n";
 import type { AnalyzeResult, CountryStats } from "@/types";
 
 vi.mock("react-plotly.js", () => ({
-  default: ({ data, layout }: { data: unknown[]; layout: unknown }) => (
-    <div data-plot data-traces={JSON.stringify(data)} data-layout={JSON.stringify(layout)} />
+  default: ({ data, layout, config, className, style }: {
+    data: unknown[];
+    layout: unknown;
+    config?: { responsive?: boolean };
+    className?: string;
+    style?: CSSProperties;
+  }) => (
+    <div
+      className={className}
+      style={style}
+      data-plot
+      data-traces={JSON.stringify(data)}
+      data-layout={JSON.stringify(layout)}
+      data-responsive={String(config?.responsive)}
+    />
   ),
 }));
 
@@ -126,6 +139,34 @@ describe("Package A Overview regressions", () => {
     expect(layout.xaxis.title).toBe(title);
     expect(container.textContent).not.toMatch(/manpower pools|mobilization|мобилизаци/i);
     expect(headers()[1].querySelector("button")?.textContent).toBe(title);
+  });
+
+  test("Overview plots are configured for fluid sizing, including optional equipment", async () => {
+    const equipment = { infantry_equipment_1: 120 };
+    const data = {
+      ...result([country("GER")]),
+      equipment_by_country: { GER: equipment },
+      world_equipment: equipment,
+    };
+    await act(async () => root.render(<AnalyzerTab readOnlyResult={data} />));
+    await act(async () => container.querySelector<HTMLButtonElement>(".analyzer-table-controls button")!.click());
+
+    const panel = container.querySelector('[role="tabpanel"]:not([hidden])')!;
+    const thematicCards = panel.querySelectorAll<HTMLElement>(".analyzer-thematic-charts > .analyzer-chart-panel");
+    expect(thematicCards).toHaveLength(5);
+    for (const card of thematicCards) expect(card.style.minWidth).toBe("");
+    const plots = Array.from(panel.querySelectorAll<HTMLElement>("[data-plot]"));
+    expect(plots).toHaveLength(10);
+    for (const plot of plots) {
+      expect(plot.classList.contains("analyzer-overview-plot")).toBe(true);
+      expect(plot.dataset.responsive).toBe("true");
+      const layout = JSON.parse(plot.dataset.layout!);
+      expect(layout.autosize).toBe(true);
+      expect(layout.width).toBeUndefined();
+      expect(layout.height).toBeUndefined();
+    }
+    expect(declarations(".analyzer-overview-plot")).toMatchObject({ width: "100%", "max-width": "100%" });
+    expect(panel.querySelector(".table-wrap .analyzer-table")).not.toBeNull();
   });
 });
 

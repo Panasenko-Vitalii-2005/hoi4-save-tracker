@@ -231,6 +231,8 @@ export function RecentAnalyses({
   >(new Map());
   const mutationInFlight = useRef(false);
   const mounted = useRef(false);
+  const shareTrigger = useRef<HTMLButtonElement>(null);
+  const historyHeading = useRef<HTMLHeadingElement>(null);
 
   const optionsLoading = loading || settledRefreshVersion !== refreshVersion;
   const comparisonState = useMemo<RecentComparisonState>(
@@ -401,7 +403,7 @@ export function RecentAnalyses({
               <RecentIcon name="history" />
             </span>
             <div>
-              <h2>{t("history.title")}</h2>
+              <h2 ref={historyHeading} tabIndex={-1}>{t("history.title")}</h2>
               <p className="micro-copy">{t("history.reopenBody")}</p>
             </div>
           </div>
@@ -688,7 +690,10 @@ export function RecentAnalyses({
                                   storageBusy ||
                                   shareItem !== null
                                 }
-                                onClick={() => setShareItem(item)}
+                                onClick={(event) => {
+                                  shareTrigger.current = event.currentTarget;
+                                  setShareItem(item);
+                                }}
                               >
                                 <RecentIcon name="share" />
                                 {t("common.share")}
@@ -757,6 +762,8 @@ export function RecentAnalyses({
         <ShareAnalysisDialog
           item={shareItem}
           initialLink={knownShares.get(shareItem.hash)}
+          trigger={shareTrigger}
+          fallback={historyHeading}
           onClose={() => setShareItem(null)}
           onCreated={(link) =>
             setKnownShares((current) => {

@@ -9,6 +9,7 @@ import { AuthenticatedAccount, notifyAuthAccountChanged } from "../src/component
 import { EXPECTED_STORAGE_ACCOUNT_HEADER, STORAGE_ACCOUNT_BOUND_HEADER } from "../src/lib/api-client";
 import { i18n } from "../src/i18n";
 import { seedCsrfCookie } from "./auth-fixture";
+import { requestDialogCancel, tabFromFocus } from "./dialog-fixture";
 import { installUploadXhrUsingFetchFixtures } from "./xhr-fixture";
 
 vi.mock("react-plotly.js", () => ({ default: () => null }));
@@ -527,6 +528,45 @@ describe("Recent Analyses", () => {
     expect(resultDate()).toBe("1945.1.1");
   });
 
+  test.each([
+    ["moves focus to Overview when focus is in the tablist", false],
+    ["preserves focus on a control outside the tablist", true],
+  ] as const)("reopening a saved result %s", async (_, moveFocusOutside) => {
+    await opened();
+    await act(async () => openButton().click());
+    expect(openRequests).toHaveLength(2);
+
+    const [overview, countryComparison] = container.querySelectorAll<HTMLButtonElement>(
+      '.analyzer-view-tabs [role="tab"]',
+    );
+    await act(async () => {
+      overview.focus();
+      overview.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        bubbles: true,
+        cancelable: true,
+      }));
+    });
+    expect(document.activeElement).toBe(countryComparison);
+    expect(countryComparison.getAttribute("aria-selected")).toBe("true");
+
+    const search = section().querySelector<HTMLInputElement>("#recent-analysis-search")!;
+    if (moveFocusOutside) {
+      search.focus();
+      expect(document.activeElement).toBe(search);
+    }
+
+    await act(async () => openRequests[1].resolve(
+      Response.json({ ...snapshot, game_date: "1945.1.1" }),
+    ));
+    expect(resultDate()).toBe("1945.1.1");
+    expect(overview.getAttribute("aria-selected")).toBe("true");
+    expect(overview.tabIndex).toBe(0);
+    expect(countryComparison.getAttribute("aria-selected")).toBe("false");
+    expect(countryComparison.tabIndex).toBe(-1);
+    expect(document.activeElement).toBe(moveFocusOutside ? search : overview);
+  });
+
   test("Open result scrolls to Strategic Overview after the result is rendered", async () => {
     const scrollIntoView = vi.fn();
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -1024,9 +1064,11 @@ describe("Recent Analyses", () => {
     expect(storage.textContent).toContain("Manage storage");
   });
 
-  test("storage confirmation returns focus to its trigger when cancelled", async () => {
+  test.each(["Cancel", "Escape"])("storage confirmation returns focus to its trigger on %s", async (dismiss) => {
     await render();
     await respond(0, [entry]);
+    const management = section().querySelector<HTMLDetailsElement>(".analyzer-storage-management")!;
+    management.open = true;
     const trigger = section().querySelector<HTMLButtonElement>(
       ".analyzer-storage-actions button",
     )!;
@@ -1035,9 +1077,39 @@ describe("Recent Analyses", () => {
     const cancel = document.querySelector<HTMLButtonElement>(
       ".storage-confirm-actions .button-secondary",
     )!;
+    const dialog = cancel.closest("dialog")!;
+    expect(dialog.open).toBe(true);
     expect(document.activeElement).toBe(cancel);
-    await act(async () => cancel.click());
+    await act(async () => {
+      if (dismiss === "Cancel") cancel.click();
+      else expect(requestDialogCancel(dialog).defaultPrevented).toBe(true);
+    });
+    expect(dialog.open).toBe(false);
     expect(document.activeElement).toBe(trigger);
+    expect(storageRequests).toHaveLength(0);
+  });
+
+  test("storage confirmation wraps focus and skips disabled confirmation before pins are acknowledged", async () => {
+    await render();
+    await respond(0, [entry]);
+    await act(async () => section().querySelector<HTMLButtonElement>(".analyzer-storage-actions button")!.click());
+    const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-labelledby="storage-confirm-title"]')!;
+    const acknowledgement = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const cancel = dialog.querySelector<HTMLButtonElement>(".storage-confirm-actions .button-secondary")!;
+    const confirm = dialog.querySelector<HTMLButtonElement>(".storage-confirm-actions .analyzer-storage-destructive")!;
+    expect(document.activeElement).toBe(cancel);
+    expect(confirm.disabled).toBe(true);
+    expect(tabFromFocus().defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(acknowledgement);
+    expect(tabFromFocus(true).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(cancel);
+
+    await act(async () => acknowledgement.click());
+    acknowledgement.focus();
+    expect(tabFromFocus(true).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(confirm);
+    expect(tabFromFocus().defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(acknowledgement);
   });
 
   test("campaign cleanup shows context, requires pinned acknowledgement and refreshes data", async () => {
@@ -1046,11 +1118,8 @@ describe("Recent Analyses", () => {
       { ...entry, pinned: true },
       { ...entry, hash: "b".repeat(64) },
     ]);
-    await act(async () =>
-      section()
-        .querySelector<HTMLButtonElement>(".analyzer-storage-actions button")!
-        .click(),
-    );
+    const trigger = section().querySelector<HTMLButtonElement>(".analyzer-storage-actions button")!;
+    await act(async () => trigger.click());
     const dialog = document.querySelector<HTMLElement>(
       '[role="dialog"][aria-labelledby="storage-confirm-title"]',
     )!;
@@ -1098,6 +1167,8 @@ describe("Recent Analyses", () => {
     expect(document.querySelector("#storage-confirm-title")).toBeNull();
     expect(section().textContent).toContain("2 saved analyses deleted.");
     expect(section().querySelector("tbody tr")).toBeNull();
+    expect(trigger.isConnected).toBe(false);
+    expect(document.activeElement).toBe(section().querySelector(".analyzer-storage-summary strong"));
   });
 
   test("uses the server deletion preview and requires a fresh confirmation after scope drift", async () => {
@@ -1255,13 +1326,21 @@ describe("Recent Analyses", () => {
       ),
     ].find((button) => button.textContent?.includes("unpinned"))!;
     await act(async () => cleanup.click());
-    const dialog = document.querySelector<HTMLElement>(
-      "#storage-confirm-title",
-    )!.parentElement!;
+    const title = document.querySelector("#storage-confirm-title")!;
+    const dialog = title.closest("dialog")!;
+    const cancel = dialog.querySelector<HTMLButtonElement>(".storage-confirm-actions .button-secondary")!;
     const confirm = [
       ...dialog.querySelectorAll<HTMLButtonElement>("button"),
     ].find((button) => button.textContent === "Delete stored analyses")!;
+    confirm.focus();
     await act(async () => confirm.click());
+    expect(dialog.getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(title);
+    expect(tabFromFocus().defaultPrevented).toBe(true);
+    expect(tabFromFocus(true).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(title);
+    await act(async () => expect(requestDialogCancel(dialog).defaultPrevented).toBe(true));
+    expect(dialog.open).toBe(true);
     await act(async () =>
       storageRequests[0].resolve(
         new Response("C:/private/results stack", { status: 503 }),
@@ -1272,6 +1351,7 @@ describe("Recent Analyses", () => {
     expect(dialog.textContent).toContain("retry when storage is available");
     expect(dialog.textContent).not.toMatch(/private|stack/);
     expect(confirm.disabled).toBe(false);
+    expect(document.activeElement).toBe(cancel);
   });
 
   test("cancelled delete confirmation sends no request and leaves the row", async () => {

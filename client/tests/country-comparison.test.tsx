@@ -164,6 +164,22 @@ describe("Country Comparison dashboard and analyzer integration", () => {
     await act(async () => [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
       .find((button) => button.textContent === label)!.click());
   };
+  const navigateTab = async (key: "ArrowLeft" | "ArrowRight") => {
+    const list = container.querySelector(".analyzer-view-tabs")!;
+    const previous = list.querySelector<HTMLButtonElement>('[aria-selected="true"]')!;
+    await act(async () => {
+      previous.focus();
+      previous.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+    const selected = list.querySelector<HTMLButtonElement>('[aria-selected="true"]')!;
+    expect(document.activeElement).toBe(selected);
+    expect(selected.tabIndex).toBe(0);
+    expect(previous.tabIndex).toBe(-1);
+    const panel = document.getElementById(selected.getAttribute("aria-controls")!);
+    expect(panel?.getAttribute("aria-labelledby")).toBe(selected.id);
+    expect(panel?.hidden).toBe(false);
+    return selected;
+  };
 
   test("renders five rows with countries as columns and their direct effective values", async () => {
     await render();
@@ -375,7 +391,14 @@ describe("Country Comparison dashboard and analyzer integration", () => {
     await act(async () => removeButton("GER").click());
     await changeSelect("Chart metric", "divisions");
     await changeSelect("Country order", "value-asc");
-    expect(headers()).toContain("D04");
+    const selection = headers();
+    expect(selection).toContain("D04");
+    expect((await navigateTab("ArrowLeft")).textContent).toBe("Overview");
+    expect(container.querySelector(".country-comparison")).toBeNull();
+    expect((await navigateTab("ArrowRight")).textContent).toBe("Country Comparison");
+    expect(headers()).toEqual(selection);
+    expect(select("Chart metric").value).toBe("divisions");
+    expect(select("Country order").value).toBe("value-asc");
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(container.querySelector('input[type="file"]')).toBeNull();
   });
@@ -414,6 +437,15 @@ describe("Country Comparison dashboard and analyzer integration", () => {
       container.querySelector<HTMLElement>(".country-comparison-help summary")!.click();
       await new Promise(resolve => setTimeout(resolve, 0));
     });
+    expect((await navigateTab("ArrowLeft")).textContent).toBe("Overview");
+    expect(container.querySelector('[role="tabpanel"]:not([hidden]) .analyzer-table')).not.toBeNull();
+    expect((await navigateTab("ArrowRight")).textContent).toBe("Country Comparison");
+    expect(container.querySelector<HTMLInputElement>('.country-comparison input[type="search"]')!.value).toBe("D04");
+    expect(container.querySelector<HTMLDetailsElement>(".country-comparison-help")!.open).toBe(true);
+    expect(headers()).toContain("D04");
+    expect(headers()).not.toContain("GER");
+    expect(select("Chart metric").value).toBe("divisions");
+    expect(select("Country order").value).toBe("name-desc");
     await act(async () => [...container.querySelectorAll<HTMLButtonElement>("button")]
       .find(button => button.textContent === "View Report")!.click());
     await act(async () => container.querySelector<HTMLButtonElement>(".report-actions button")!.click());

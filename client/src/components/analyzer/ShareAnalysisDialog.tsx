@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState, type RefObject } from "react";
+import { useModalFocus } from "@/hooks/useModalFocus";
 import type { RecentAnalysis } from "@/types";
 import { apiFetch } from "@/lib/api-client";
 import { trackAnalysisEvent } from "@/lib/product-telemetry";
@@ -9,6 +10,13 @@ export interface PublicShareLink {
   path: string;
 }
 
+type ShareFeedbackKey =
+  | "share.created"
+  | "share.createFailed"
+  | "share.copiedStatus"
+  | "share.copyFailed"
+  | "share.revokeFailed";
+
 const PUBLIC_ID = /^[A-Za-z0-9_-]{22}$/;
 
 function publicUrl(link: PublicShareLink): string {
@@ -18,37 +26,35 @@ function publicUrl(link: PublicShareLink): string {
 export function ShareAnalysisDialog({
   item,
   initialLink,
+  trigger,
+  fallback,
   onClose,
   onCreated,
   onRevoked,
 }: {
   item: RecentAnalysis;
   initialLink?: PublicShareLink;
+  trigger?: RefObject<HTMLButtonElement | null>;
+  fallback?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onCreated: (link: PublicShareLink) => void;
   onRevoked: () => void;
 }) {
   const { t } = useAppTranslation();
-  const [link, setLink] = useState<PublicShareLink | null>(
+  const [share, setShare] = useState<PublicShareLink | "revoked" | null>(
     initialLink ?? null,
   );
+  const link = share === "revoked" ? null : share;
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const [feedbackKey, setFeedbackKey] = useState<ShareFeedbackKey | null>(null);
+  const statusKey = share === "revoked" ? "share.revoked" : feedbackKey;
   const primaryAction = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    primaryAction.current?.focus();
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const modal = useModalFocus({ initialFocus: primaryAction, trigger, fallback, busy, onDismiss: onClose });
 
   const create = async () => {
     if (busy) return;
     setBusy(true);
-    setMessage("");
+    setFeedbackKey(null);
     try {
       const response = await apiFetch(
         `/api/analyze/recent/${encodeURIComponent(item.hash)}/share`,
@@ -63,12 +69,12 @@ export function ShareAnalysisDialog({
       )
         throw new Error("Invalid share response");
       const created = { id: value.id, path: value.path };
-      setLink(created);
+      setShare(created);
       onCreated(created);
       void trackAnalysisEvent("analysis_shared", item.hash);
-      setMessage(t("share.created"));
+      setFeedbackKey("share.created");
     } catch {
-      setMessage(t("share.createFailed"));
+      setFeedbackKey("share.createFailed");
     } finally {
       setBusy(false);
     }
@@ -78,9 +84,9 @@ export function ShareAnalysisDialog({
     if (!link || busy) return;
     try {
       await navigator.clipboard.writeText(publicUrl(link));
-      setMessage(t("share.copiedStatus"));
+      setFeedbackKey("share.copiedStatus");
     } catch {
-      setMessage(t("share.copyFailed"));
+      setFeedbackKey("share.copyFailed");
     }
   };
 
@@ -94,35 +100,37 @@ export function ShareAnalysisDialog({
     )
       return;
     setBusy(true);
-    setMessage("");
+    setFeedbackKey(null);
     try {
       const response = await apiFetch(
         `/api/analyze/recent/${encodeURIComponent(item.hash)}/share`,
         { method: "DELETE" },
       );
       if (!response.ok) throw new Error("Revoke unavailable");
-      setLink(null);
+      setShare("revoked");
       onRevoked();
-      setMessage(t("share.revoked"));
     } catch {
-      setMessage(t("share.revokeFailed"));
+      setFeedbackKey("share.revokeFailed");
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="share-dialog-backdrop" role="presentation">
-      <section
-        className="panel share-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="share-analysis-title"
-        aria-describedby="share-analysis-description"
-        aria-busy={busy}
-      >
+    <dialog
+      ref={modal.dialogRef}
+      className="share-dialog-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="share-analysis-title"
+      aria-describedby="share-analysis-description"
+      aria-busy={busy}
+      onKeyDown={modal.onKeyDown}
+      onCancel={modal.onCancel}
+    >
+      <section className="panel share-dialog">
         <div className="panel-head">
-          <h2 id="share-analysis-title">{t("share.title")}</h2>
+          <h2 ref={modal.titleRef} id="share-analysis-title" tabIndex={-1}>{t("share.title")}</h2>
           <button
             className="button button-secondary"
             onClick={onClose}
@@ -132,7 +140,7 @@ export function ShareAnalysisDialog({
             {t("common.close")}
           </button>
         </div>
-        {!link && message !== t("share.revoked") ? (
+        {share === null ? (
           <>
             <p id="share-analysis-description">
               {t("share.createBody")}
@@ -202,9 +210,9 @@ export function ShareAnalysisDialog({
           <p id="share-analysis-description">{t("share.revoked")}</p>
         )}
         <div className="micro-copy" role="status" aria-live="polite">
-          {message}
+          {statusKey ? t(statusKey) : null}
         </div>
       </section>
-    </div>
+    </dialog>
   );
 }

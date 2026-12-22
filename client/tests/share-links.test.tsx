@@ -3,7 +3,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import App from "../src/App";
 import { RecentAnalyses } from "../src/components/analyzer/RecentAnalyses";
+import { i18n } from "../src/i18n";
 import { seedCsrfCookie } from "./auth-fixture";
+import { requestDialogCancel, tabFromFocus } from "./dialog-fixture";
 
 vi.mock("react-plotly.js", () => ({ default: () => null }));
 
@@ -132,15 +134,16 @@ describe("Recent Analyses Share action", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    await i18n.changeLanguage("en");
     if (clipboardDescriptor)
       Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
     else delete (navigator as Navigator & { clipboard?: Clipboard }).clipboard;
     vi.unstubAllGlobals();
   });
 
-  const render = async () => {
+  const render = async (analyzing = false) => {
     await act(async () =>
-      root.render(<RecentAnalyses refreshVersion={0} onOpen={() => {}} />),
+      root.render(<RecentAnalyses refreshVersion={0} analyzing={analyzing} onOpen={() => {}} />),
     );
   };
   const button = (label: string) =>
@@ -150,7 +153,7 @@ describe("Recent Analyses Share action", () => {
     )!;
   const openDialog = async () => {
     await act(async () => button(`Share analysis ${entry.fileName}`).click());
-    return container.querySelector<HTMLElement>('[role="dialog"]')!;
+    return container.querySelector<HTMLDialogElement>('[role="dialog"]')!;
   };
   const createLink = async () => {
     const dialog = await openDialog();
@@ -187,14 +190,55 @@ describe("Recent Analyses Share action", () => {
 
   test("Cancel and Escape close confirmation without creating a share", async () => {
     await render();
+    const trigger = button(`Share analysis ${entry.fileName}`);
+    trigger.focus();
     await openDialog();
+    expect(trigger.disabled).toBe(true);
     await act(async () => button("Cancel").click());
     expect(container.querySelector('[role="dialog"]')).toBeNull();
-    await openDialog();
-    await act(async () =>
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })),
-    );
+    expect(document.activeElement).toBe(trigger);
+
+    const dialog = await openDialog();
+    await act(async () => expect(requestDialogCancel(dialog).defaultPrevented).toBe(true));
     expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(dialog.open).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    expect(shareRequests).toHaveLength(0);
+  });
+
+  test("Share wraps Tab and Shift+Tab at the modal boundaries", async () => {
+    await render();
+    const dialog = await openDialog();
+    expect(dialog.open).toBe(true);
+    expect(document.activeElement).toBe(button("Create public link"));
+
+    expect(tabFromFocus().defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(button("Close share dialog"));
+    expect(tabFromFocus(true).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(button("Create public link"));
+  });
+
+  test("Share gives focus to Recent Analyses when the opener is still disabled", async () => {
+    await render();
+    const trigger = button(`Share analysis ${entry.fileName}`);
+    await openDialog();
+    await render(true);
+    await act(async () => button("Cancel").click());
+
+    expect(trigger.disabled).toBe(true);
+    expect(document.activeElement).toBe(container.querySelector(".analyzer-recent-heading h2"));
+    expect(document.activeElement).not.toBe(trigger);
+  });
+
+  test("Share releases its modal while the containing view is hidden", async () => {
+    await render();
+    const dialog = await openDialog();
+    await act(async () => { container.hidden = true; });
+    expect(dialog.open).toBe(false);
+
+    await act(async () => { container.hidden = false; });
+    expect(dialog.open).toBe(true);
+    expect(document.activeElement).toBe(button("Create public link"));
     expect(shareRequests).toHaveLength(0);
   });
 
@@ -221,20 +265,29 @@ describe("Recent Analyses Share action", () => {
 
   test("Copy uses the Clipboard API with the user-facing route", async () => {
     await render();
-    await createLink();
+    const dialog = await createLink();
     await act(async () => button("Copy link").click());
     expect(clipboard).toHaveBeenCalledWith(
       new URL(`/share/${publicId}`, window.location.origin).toString(),
     );
     expect(container.textContent).toContain("Public link copied");
+    await act(async () => { await i18n.changeLanguage("ru"); });
+    expect(dialog.querySelector('[role="status"]')?.textContent).toBe(
+      i18n.getFixedT("ru")("share.copiedStatus"),
+    );
+    expect(clipboard).toHaveBeenCalledTimes(1);
   });
 
   test("clipboard failure leaves URL visible and selectable", async () => {
     clipboard.mockRejectedValueOnce(new Error("denied"));
     await render();
-    await createLink();
+    const dialog = await createLink();
     await act(async () => button("Copy link").click());
     expect(container.textContent).toContain("Select and copy the URL");
+    await act(async () => { await i18n.changeLanguage("ru"); });
+    expect(dialog.querySelector('[role="status"]')?.textContent).toBe(
+      i18n.getFixedT("ru")("share.copyFailed"),
+    );
     expect(container.querySelector<HTMLInputElement>("#public-share-url")?.value).toContain(
       publicId,
     );
@@ -246,6 +299,7 @@ describe("Recent Analyses Share action", () => {
     await act(async () => button("Close share dialog").click());
     await openDialog();
     expect(container.querySelector("#public-share-url")).not.toBeNull();
+    expect(document.activeElement).toBe(button("Copy link"));
     expect(container.textContent).not.toContain("Create public link");
     expect(shareRequests).toHaveLength(1);
   });
@@ -269,9 +323,9 @@ describe("Recent Analyses Share action", () => {
     expect(container.querySelector("#public-share-url")).not.toBeNull();
   });
 
-  test("confirmed revoke uses the dedicated action and makes private link state inactive", async () => {
+  test("confirmed revoke stays visible and translates without requests when the language changes", async () => {
     await render();
-    await createLink();
+    const dialog = await createLink();
     await act(async () => button("Revoke link").click());
     expect(shareRequests[1].method).toBe("DELETE");
     await act(async () =>
@@ -279,15 +333,66 @@ describe("Recent Analyses Share action", () => {
     );
     expect(container.textContent).toContain("Public link revoked");
     expect(container.querySelector("#public-share-url")).toBeNull();
+    expect(dialog.querySelector('[role="status"]')?.textContent).toBe(
+      i18n.getFixedT("en")("share.revoked"),
+    );
+
+    const requestCount = vi.mocked(fetch).mock.calls.length;
+    await act(async () => { await i18n.changeLanguage("ru"); });
+
+    const tRussian = i18n.getFixedT("ru");
+    expect(container.querySelector('[role="dialog"]')).toBe(dialog);
+    expect(dialog.querySelector("#share-analysis-description")?.textContent).toBe(
+      tRussian("share.revoked"),
+    );
+    expect(dialog.querySelector('[role="status"]')?.textContent).toBe(
+      tRussian("share.revoked"),
+    );
+    expect(dialog.textContent).not.toContain(tRussian("share.create"));
+    expect(fetch).toHaveBeenCalledTimes(requestCount);
+
+    await act(async () => { await i18n.changeLanguage("en"); });
     await act(async () => button("Close share dialog").click());
     await openDialog();
     expect(container.textContent).toContain("Create public link");
   });
 
+  test("failed revoke preserves the link and translates the retryable error", async () => {
+    await render();
+    const dialog = await createLink();
+    await act(async () => button("Revoke link").click());
+    expect(shareRequests[1].method).toBe("DELETE");
+    await act(async () =>
+      shareRequests[1].resolve(new Response("Private backend error", { status: 503 })),
+    );
+    const status = dialog.querySelector('[role="status"]');
+    expect(status?.textContent).toBe(i18n.getFixedT("en")("share.revokeFailed"));
+
+    const requestCount = vi.mocked(fetch).mock.calls.length;
+    await act(async () => { await i18n.changeLanguage("ru"); });
+
+    const tRussian = i18n.getFixedT("ru");
+    expect(status?.textContent).toBe(tRussian("share.revokeFailed"));
+    expect(dialog.querySelector<HTMLInputElement>("#public-share-url")?.value).toBe(
+      new URL(`/share/${publicId}`, window.location.origin).toString(),
+    );
+    expect(button(tRussian("share.revoke")).disabled).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(requestCount);
+  });
+
   test("failed create is safe, retryable and never renders backend text", async () => {
     await render();
-    await openDialog();
-    await act(async () => button("Create public link").click());
+    const dialog = await openDialog();
+    const create = button("Create public link");
+    await act(async () => create.click());
+    const title = dialog.querySelector("h2");
+    expect(dialog.getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(title);
+    expect(tabFromFocus().defaultPrevented).toBe(true);
+    expect(tabFromFocus(true).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(title);
+    await act(async () => expect(requestDialogCancel(dialog).defaultPrevented).toBe(true));
+    expect(dialog.open).toBe(true);
     await act(async () =>
       shareRequests[0].resolve(
         new Response("C:/private/share-store stack", { status: 503 }),
@@ -298,6 +403,7 @@ describe("Recent Analyses Share action", () => {
       container.querySelector('[role="dialog"] [role="status"]')?.textContent,
     ).not.toMatch(/private|stack/i);
     expect(button("Create public link").disabled).toBe(false);
+    expect(document.activeElement).toBe(create);
     expect(telemetryRequests).toHaveLength(0);
   });
 
@@ -362,6 +468,7 @@ describe("public /share route", () => {
     container.remove();
     window.history.replaceState({}, "", "/");
     document.title = originalTitle;
+    await i18n.changeLanguage("en");
     vi.unstubAllGlobals();
   });
 
@@ -504,15 +611,56 @@ describe("public /share route", () => {
     expect(document.title).not.toContain(entry.fileName);
   });
 
-  test("public tabs remain native keyboard-focusable controls", async () => {
+  test.each(["en", "ru"])("public tabs manage keyboard focus and panel selection in %s", async (language) => {
+    await i18n.changeLanguage(language);
     await render();
     await resolve();
-    const tabs = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-    expect(tabs.length).toBeGreaterThan(1);
-    expect(tabs[0].tabIndex).toBe(0);
-    tabs[1].focus();
-    expect(document.activeElement).toBe(tabs[1]);
-    await act(async () => tabs[1].click());
-    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    const list = container.querySelector(".analyzer-view-tabs[role='tablist']")!;
+    const tabs = Array.from(list.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+    expect(tabs).toHaveLength(8);
+    expect(list.getAttribute("aria-label")).toBe(i18n.t("analysis.viewsLabel"));
+    expect(tabs[0].textContent).toBe(i18n.t("analysis.sections.overview"));
+    expect(tabs[1].textContent).toBe(i18n.t("countryComparison.tab"));
+
+    const expectSelection = (selected: number) => {
+      expect(document.activeElement).toBe(tabs[selected]);
+      expect(tabs.filter((tab) => tab.tabIndex === 0)).toEqual([tabs[selected]]);
+      for (const [index, tab] of tabs.entries()) {
+        const active = index === selected;
+        expect(tab.tabIndex).toBe(active ? 0 : -1);
+        expect(tab.getAttribute("aria-selected")).toBe(String(active));
+        const panelId = tab.getAttribute("aria-controls")!;
+        const panel = document.getElementById(panelId);
+        expect(panel?.getAttribute("role")).toBe("tabpanel");
+        expect(panel?.getAttribute("aria-labelledby")).toBe(tab.id);
+        expect(panel?.hidden).toBe(!active);
+        if (active) {
+          expect(panel?.tabIndex).toBe(0);
+          expect(panel?.querySelector(".analyzer-view-context")).not.toBeNull();
+        }
+      }
+    };
+
+    await act(async () => tabs[0].focus());
+    expectSelection(0);
+    const last = tabs.length - 1;
+    for (const [key, expectedIndex] of [
+      ["ArrowLeft", last],
+      ["ArrowRight", 0],
+      ["ArrowRight", 1],
+      ["ArrowLeft", 0],
+      ["End", last],
+      ["Home", 0],
+    ] as const) {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      await act(async () => { document.activeElement?.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+      expectSelection(expectedIndex);
+    }
+    const down = new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+    await act(async () => { tabs[0].dispatchEvent(down); });
+    expect(down.defaultPrevented).toBe(false);
+    expectSelection(0);
+    expect(requests).toHaveLength(1);
   });
 });

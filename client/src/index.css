@@ -3325,6 +3325,25 @@ select {
   margin-top: 0; /* gap from parent grid handles spacing */
 }
 
+.analyzer-chart-panel,
+.analyzer-charts-row > * {
+  min-width: 0;
+}
+
+.analyzer-overview-plot {
+  width: 100%;
+  max-width: 100%;
+}
+
+.analyzer-thematic-charts {
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.analyzer-thematic-charts > .analyzer-chart-panel {
+  flex: 1 1 280px;
+}
+
 #analyzerResults {
   display: grid;
   gap: 18px;
@@ -3383,6 +3402,21 @@ select {
 @media (max-width: 1100px) {
   .analyzer-charts-row {
     flex-direction: column;
+  }
+
+  .analyzer-thematic-charts {
+    flex-wrap: nowrap;
+  }
+
+  .analyzer-thematic-charts > .analyzer-chart-panel {
+    flex: 1;
+  }
+}
+
+@media (max-width: 560px) {
+  .analyzer-chart-panel > .panel-head > * {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -5822,6 +5856,12 @@ button {
   box-shadow: inset 0 -2px var(--accent);
 }
 
+.analyzer-view-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: inherit;
+}
+
 .analyzer-view-context {
   display: flex;
   align-items: flex-end;
@@ -6516,13 +6556,24 @@ button {
 }
 
 /* Empty states and contextual notes */
-.share-dialog-backdrop {
+dialog.share-dialog-backdrop[open] {
   position: fixed;
-  z-index: 1000;
   inset: 0;
   display: grid;
   place-items: center;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
   padding: 20px;
+  border: 0;
+  overflow: visible;
+  background: transparent;
+  color: inherit;
+}
+
+.share-dialog-backdrop::backdrop {
   background: rgba(8, 13, 16, 0.68);
 }
 
