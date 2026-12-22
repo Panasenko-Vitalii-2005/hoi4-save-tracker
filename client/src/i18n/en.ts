@@ -789,6 +789,35 @@ export const en = {
     missingResults: "Missing result files: {{value}}",
     title: "Your saved analyses", checking: "Checking storage…", unavailable: "Storage status unavailable", logicalData: "{{size}} logical result data", limit: "Shared artifact-store limit: {{size}}", explanation: "Uploaded .hoi4 files are processed temporarily and are not retained here. Derived analysis results and Recent metadata are stored locally; deleting a result means analyzing the original save again to reopen it.", manage: "Manage storage", knownCampaign: "Known campaign", deleteCampaign: "Delete campaign", deleteUnpinned: "Delete {{count}} unpinned", protected: "Pinned analyses are protected from unpinned cleanup. Removing an analysis revokes your access; its current global public link is revoked for everyone, including co-owners. Their saved results remain accessible. The physical artifact may remain.", confirmCampaign: "Delete campaign analyses?", confirmUnpinned: "Delete all unpinned analyses?", confirmBody: "This removes {{count}} analyses from your history and revokes their current global public links, including for co-owners. Their saved results remain accessible. Original saves are unchanged; physical artifacts may remain.", cleanupFailed: "Cleanup failed", deleting: "Deleting…", deleteStored: "Delete stored analyses",
   },
+  changeHighlights: {
+    "title": "Change Highlights",
+    "description": "Selected snapshot differences, Target − Base. Direction does not imply success or failure; the snapshots do not establish causes.",
+    "world": "World total",
+    "increase": "Target higher",
+    "decrease": "Target lower",
+    "from_zero": "From zero · percentage unavailable",
+    "to_zero": "To zero",
+    "score": "Selection score: {{value}}",
+    "method": "How highlights are selected",
+    "policy": "Up to five highlights, at most one per metric. Score = min(|delta| / scale, 10) + min(|delta| / max(Base, scale), 1). The first term measures absolute size in metric-specific units; the relative bonus is capped at 1 with a baseline floor. Scales below are selection heuristics, not strategic valuations or minimum change cutoffs. Ties use the metric order below, then larger absolute delta within that metric, then country tag.",
+    "scope": "Six metrics use countries present in both snapshots; aircraft use the world total because the comparison has no aircraft field per country. World totals for the other metrics are omitted to avoid duplication. Other changes remain in the detailed comparison. Different or unknown campaigns, game versions and chronology retain the limitations shown in the comparison context; these are raw snapshot differences.",
+    "excluded": "Some values are unavailable, inconsistent or belong to countries present in only one snapshot. They are excluded, never treated as zero; inspect the detailed comparison.",
+    "limitations": "Campaign, game-version or chronology evidence differs or is incomplete. These highlights show raw snapshot differences, not verified progress within a campaign.",
+    "states": {
+      "same_analysis": "The same analysis is selected on both sides. There are no snapshot changes to highlight.",
+      "no_changes": "No non-zero changes in the available supported metrics.",
+      "unavailable": "No supported metric has trustworthy numerical values in both snapshots."
+    },
+    "metrics": {
+      "manpowerInField": "Deployed land manpower",
+      "divisions": "Divisions",
+      "aircraft": "Aircraft",
+      "ships": "Ships",
+      "effectiveMilitaryFactories": "Effective military factories",
+      "effectiveCivilianFactories": "Effective civilian factories",
+      "effectiveDockyards": "Effective dockyards"
+    }
+  },
   compare: {
     selectedUnavailable: "A selected result is no longer available. Choose another analysis.",
     label: "Compare saves", eyebrow: "Saved analysis comparison", title: "Compare Saves", unavailable: "Comparison options unavailable", unavailableBody: "Recent analyses could not be loaded. Existing saved data has not been changed.", loadingOptions: "Loading comparison options…", reading: "Reading saved analyses.", needTwo: "Analyze at least two saves before comparing campaign snapshots.", needOneMore: "One saved analysis is ready. Analyze one more save to compare changes.", analyzeAnother: "Analyze Another Save", subtitle: "Compare two saved world snapshots.", semantics: "All values show the difference Target − Base.", base: "Base", target: "Target", select: "Select an analysis", noSave: "No save selected", swap: "Swap", swapAria: "Swap base and target analyses", comparing: "Comparing…", action: "Compare", loading: "Loading saved analyses for comparison…",

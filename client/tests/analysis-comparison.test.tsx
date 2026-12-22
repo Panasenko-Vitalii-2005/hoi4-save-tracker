@@ -202,6 +202,37 @@ describe("Save comparison UI", () => {
   };
   const results = () =>
     container.querySelector('[aria-label="Comparison results"]')!;
+  test("highlights follow the completed pair through selection, cancelled requests, completion and report navigation", async () => {
+    await render(); await choose(); await click("Compare"); await finish();
+    const highlights = () => container.querySelector(".change-highlights")!;
+    expect(highlights().querySelector('[data-metric="effectiveMilitaryFactories"]')!.textContent).toContain("+2 (+20%)");
+    await select("compare-target", entries[2].hash);
+    expect(container.textContent).toContain("Showing the last completed comparison below");
+    expect(highlights().textContent).toContain("+2 (+20%)");
+    expect(results().querySelector(".comparison-direction")!.textContent).toContain("Target.hoi4");
+    await click("Compare");
+    const cancelled = comparisons().at(-1)!;
+    await select("compare-target", entries[1].hash);
+    await act(async () => cancelled.resolve(Response.json(response(entries[0].hash, entries[2].hash))));
+    expect(highlights().textContent).toContain("+2 (+20%)");
+    await select("compare-target", entries[2].hash); await click("Compare");
+    const next = response(entries[0].hash, entries[2].hash);
+    next.countries = [row("ENG", true)];
+    next.countries[0].effectiveMilitaryFactories = diff(20, 15);
+    next.countries[0].effectiveCivilianFactories = diff(8, 8);
+    await finish(next);
+    expect(highlights().querySelector('[data-metric="effectiveMilitaryFactories"]')!.textContent).toContain("−5 (-25%)");
+    expect(highlights().querySelector('[data-country="GER"]')).toBeNull();
+    expect(results().querySelector(".comparison-direction")!.textContent).toContain("Third.hoi4");
+    expect(container.textContent).not.toContain("Showing the last completed comparison below");
+    expect(results().querySelector(".comparison-country-table")!.textContent).toContain("ENG");
+    await click("View Report");
+    expect(container.textContent).toContain("Base and Target Comparison");
+    expect(container.querySelector(".change-highlights")).toBeNull();
+    await click("← Back");
+    expect(highlights().textContent).toContain("−5 (-25%)");
+  });
+
   test("C1 counts a successfully displayed known chronological Compare, not loading or incompatible selections", async () => {
     sessionStorage.clear();
     sessionStorage.setItem(

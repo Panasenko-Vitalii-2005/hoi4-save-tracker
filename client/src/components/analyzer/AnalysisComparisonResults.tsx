@@ -17,6 +17,7 @@ import {
 } from "@/lib/data-export";
 import { EquipmentProductionComparisonPanel } from "./EquipmentProductionComparisonPanel";
 import { EconomyComparisonPanel } from "./EconomyComparisonPanel";
+import { ChangeHighlights } from "./ChangeHighlights";
 
 type CountryMetricKey = keyof Omit<
   CountryComparison,
@@ -349,6 +350,7 @@ export function AnalysisComparisonResults({
           {t("compare.noDifferences")}
         </p>
       )}
+      <ChangeHighlights data={data} />
       <div className="comparison-summary" aria-label={t("compare.globalSummary")}>
         {GLOBAL_COLUMNS.map(({ key, labelKey, compact }) => (
           <SummaryCard
