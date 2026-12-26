@@ -22,11 +22,13 @@ const {
   runtimeFingerprintDifferences,
 } = require('./verify-release-plan.cjs');
 const { range } = require('./verify-trusted-proxy-compose.cjs');
+const {createExecutor} = require('./controlled-backend-rollback.cjs');
 const repo = path.resolve(__dirname, '../..');
 const project = `hoi4-release-test-${randomUUID().slice(0, 8)}`;
 const withFeedGuard = process.argv[5] === '--with-feedguard';
 const recoveryMode = process.argv[6];
-const mixedRecovery = ['--recover-frontend', '--recover-frontend-failure'].includes(recoveryMode);
+const backendRollback = ['--rollback-backend', '--rollback-backend-refusal'].includes(recoveryMode);
+const mixedRecovery = backendRollback || ['--recover-frontend', '--recover-frontend-failure'].includes(recoveryMode);
 const feedGuardName = 'feedguard-static';
 const feedGuardBody = '<fixture>isolated FeedGuard</fixture>';
 let phase = 'preflight';
@@ -101,7 +103,7 @@ async function main() {
     !/^[a-zA-Z0-9:-]+$/.test(process.argv[4])
   ) {
     console.log(
-      'NOT EXECUTED: use node server/scripts/test-release-docker.cjs --run --expect-daemon <approved-isolated-daemon-ID> [--with-feedguard [--recover-frontend|--recover-frontend-failure]]',
+      'NOT EXECUTED: use node server/scripts/test-release-docker.cjs --run --expect-daemon <approved-isolated-daemon-ID> [--with-feedguard [--recover-frontend|--recover-frontend-failure|--rollback-backend|--rollback-backend-refusal]]',
     );
     process.exitCode = 2;
     return;
@@ -286,7 +288,7 @@ async function main() {
       backend: nodeService(
         3001,
         ['application', 'database'],
-        ['history:/app/data'],
+        [`${backendRollback ? 'analysis-history' : 'history'}:/app/data`],
       ),
       frontend: mixedRecovery ? {
         image: oldFrontend.Id,
@@ -340,7 +342,7 @@ async function main() {
       },
     },
     volumes: {
-      history: {},
+      [backendRollback ? 'analysis-history' : 'history']: {},
       db: {},
       'caddy-config': {},
       ...(withFeedGuard ? { 'caddy-data': {} } : {}),
@@ -349,6 +351,11 @@ async function main() {
   if (mixedRecovery) base.services.backend.depends_on = {
     migrate: { condition: 'service_completed_successfully' },
   };
+  if (backendRollback) Object.assign(base.services.backend.environment, {
+    HOI4_RECENT_ANALYSES_FILE: '/app/data/recent-analyses.json',
+    HOI4_SHARED_ANALYSES_FILE: '/app/data/shared-analyses.json',
+    HOI4_ANALYSIS_RESULTS_DIR: '/app/data/analysis-results',
+  });
   const files = [
     write('docker-compose.yml', base),
     write('docker-compose.private-alpha.yml', {}),
@@ -524,6 +531,20 @@ async function main() {
       'CREATE TABLE release_fixture (id integer PRIMARY KEY, marker text NOT NULL); ' +
       "INSERT INTO release_fixture VALUES (1, 'before-release');",
     );
+    if (backendRollback) {
+      const key = 'a'.repeat(64);
+      psql("CREATE TABLE analysis_ownership (user_id text, analysis_hash text, history_metadata jsonb); " +
+        `INSERT INTO analysis_ownership VALUES ('fixture-user', '${key}', NULL);`);
+      const seed = `const fs=require('node:fs'), z=require('node:zlib'); const k=process.argv[1];
+      fs.mkdirSync('/app/data/analysis-results',{recursive:true});
+      fs.writeFileSync('/app/data/analysis-results/'+k+'.json.gz',z.gzipSync(JSON.stringify({
+        formatVersion:1,hash:k,savedAt:'2025-01-01T00:00:00Z',result:{fixture:true}
+      })));
+      fs.writeFileSync('/app/data/recent-analyses.json',JSON.stringify({items:[{
+        hash:k,fileName:'fixture',analyzedAt:'2025-01-01T00:00:00Z',hasPersistedResult:true
+      }]}));`;
+      docker(m, ['exec', containers.backend.Id, 'node', '-e', seed, key]);
+    }
     baselineDatabase = databaseCheckpoint();
     assert.match(baselineDatabase, /^on\r?\n\d+\r?\n1\|before-release$/);
     docker(m, [
@@ -680,6 +701,46 @@ async function main() {
       schemaVersion: 1, manifestSha256: hash(m), receiptSha256: hash(beforeReceipt),
       fenceSha256: hash(beforeFence), backend, settledEvidence: 'isolated/native-supervisor-completed',
     };
+    if (backendRollback) {
+      const authority = 'isolated/no-public-ingress-and-exclusive-daemon';
+      const refuse = recoveryMode === '--rollback-backend-refusal';
+      const executor = createExecutor(m, incident, authority, {
+        docker(args, input) {
+          const observed = docker(m, args, 45000, input);
+          if (!refuse || args[0] !== 'inspect') return observed;
+          const list = JSON.parse(observed);
+          for (const c of list) {
+            if (c?.Image === old.Id && c.State?.Status === 'created' &&
+                c.Config?.Labels?.['com.docker.compose.service'] === 'backend')
+              c.HostConfig.Privileged = true; // Read-side fault, never a host mutation.
+          }
+          return JSON.stringify(list);
+        },
+      });
+      const approved = executor.plan();
+      assert.deepEqual(approved.services, ['backend']);
+      const result = executor.execute(approved.approvalToken);
+      const journal = JSON.parse(fs.readFileSync(result.journal));
+      assertProtectedFixtures();
+      assert.deepEqual(fs.readFileSync(receiptFile), beforeReceipt);
+      assert.deepEqual(fs.readFileSync(fencePath(m)), beforeFence);
+      assert.equal(inspectService('frontend').Id, m.baselineContainers.frontend.id);
+      assert.equal(journal.coldAudit.artifactCount, 1);
+      if (refuse) {
+        assert.equal(result.outcome, 'BACKEND_RESTORED_TO_CANDIDATE');
+        assert.equal(result.failedCheck, 'BASELINE_RUNTIME_HOST_CONFIG');
+        assert.deepEqual(journal.operations.map((entry) => entry.step),
+          ['stop-candidate', 'create-baseline', 'create-candidate', 'start-candidate']);
+        assert.equal(inspectService('backend').Image, next.Id);
+      } else {
+        assert.equal(result.outcome, 'BACKEND_ROLLED_BACK');
+        assert.deepEqual(journal.operations.map((entry) => entry.step),
+          ['stop-candidate', 'create-baseline', 'start-baseline']);
+        assert.equal(inspectService('backend').Image, old.Id);
+      }
+      console.log(`PASS native ${result.outcome}, stopped verification, cold audit and original incident bytes`);
+      return;
+    }
     const planning = controlled.planRecovery(m, incident);
     assert.deepEqual(planning.changes, ['frontend']);
     const result = controlled.recover(m, incident, planning.token);

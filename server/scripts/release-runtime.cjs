@@ -105,7 +105,7 @@ function verifyRuntimeService(
   compose,
   helpers,
 ) {
-  const { check, equal, scopedDependencies } = helpers;
+  const { check, equal, scopedDependencies, verifyConfiguredAliases } = helpers;
   check(
     Object.keys(service).every((k) => SERVICE_FIELDS.has(k)),
     'UNVERIFIABLE_RUNTIME_SETTING',
@@ -267,7 +267,7 @@ function verifyRuntimeService(
         ...(settings?.aliases || []),
       ].filter(Boolean),
     );
-    if (container.State.Running) {
+    if (container.State.Running || verifyConfiguredAliases) {
       check(
         (actual.Aliases || []).every((a) => aliases.has(a)),
         'BASELINE_RUNTIME_ALIAS',

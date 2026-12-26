@@ -684,6 +684,7 @@ function mutationProcess(
   descriptors = activeLockDescriptors,
   platform = process.platform,
   expectedBinding,
+  backendRollback,
 ) {
   check(
     platform === 'linux' && descriptors.length === 2,
@@ -697,7 +698,7 @@ function mutationProcess(
       process.execPath,
       [path.join(__dirname, 'release-docker-process.cjs')],
       {
-        input: JSON.stringify({ context: m.docker.context, args, timeout, ...(m.compatibilityProfile === compat.RECOVERY ? {compatibilityProfile: compat.RECOVERY, endpoint: m.docker.endpoint, daemonId: m.docker.daemonId,
+        input: JSON.stringify({ context: m.docker.context, args, timeout, ...(backendRollback ? {backendRollback} : {}), ...(m.compatibilityProfile === compat.RECOVERY ? {compatibilityProfile: compat.RECOVERY, endpoint: m.docker.endpoint, daemonId: m.docker.daemonId,
           expectedPolicyFingerprint: expectedBinding?.policyFingerprint, expectedProfileFingerprint: expectedBinding?.profileFingerprint} : {}) }),
         env: sanitizedEnvironment(),
         encoding: 'utf8',
@@ -1242,7 +1243,7 @@ function createTool(options = {}) {
       );
   }
   const json = (m, args) => JSON.parse(docker(m, args));
-  function collect(m, receipt) {
+  function collect(m, receipt, backendRollback) {
     validateFiles(m);
     const recovery = m.compatibilityProfile === compat.RECOVERY ? (options.composeAttestation || compat.attestRecovery)(m.docker) : null;
     if (recovery) check(recovery.profileId === compat.RECOVERY && recovery.plugin?.path === compat.profile(compat.RECOVERY).composePath &&
@@ -1311,7 +1312,8 @@ function createTool(options = {}) {
     ])
       .split(/\s+/)
       .filter(Boolean);
-    check(ids.length === SERVICES.length, 'UNEXPECTED_CONTAINER');
+    check(ids.length === SERVICES.length || (backendRollback && ids.length === SERVICES.length - 1),
+      'UNEXPECTED_CONTAINER');
     const containers = {};
     for (const c of json(m, ['inspect', ...ids])) {
       const labels = c.Config.Labels;
@@ -1327,7 +1329,7 @@ function createTool(options = {}) {
     }
     equal(
       Object.keys(containers).sort(),
-      [...SERVICES].sort(),
+      SERVICES.filter((name) => name !== 'backend' || containers.backend || !backendRollback).sort(),
       'UNEXPECTED_CONTAINER',
     );
     // Reconcile the independently captured runtime with effective image/Compose
@@ -1338,6 +1340,8 @@ function createTool(options = {}) {
       check(rawVersion === m.composeNoDeps.version, 'COMPOSE_SCOPED_DEPENDENCIES_VERSION');
     for (const name of m.services) {
       const c = containers[name];
+      if (!c && backendRollback && name === 'backend') continue;
+      if (backendRollback === 'protected' && name === 'backend') continue;
       check(inspectedImages[c.Image], 'RUNTIME_IMAGE_DRIFT');
       verifyRuntimeService(
         name,
@@ -1348,7 +1352,10 @@ function createTool(options = {}) {
         {
           check,
           equal,
-          scopedDependencies: expectsScopedDependencyLabel(m, name, effectiveBefore.services[name], c, receipt),
+          scopedDependencies: Boolean(backendRollback && name === 'backend') ||
+            expectsScopedDependencyLabel(m, name, effectiveBefore.services[name], c, receipt),
+          verifyConfiguredAliases: Boolean(backendRollback && name === 'backend' &&
+            c.State.Status === 'created'),
         },
       );
     }
@@ -1356,7 +1363,7 @@ function createTool(options = {}) {
       catch { throw new ReleaseError('COMPOSE_CREATOR_EVIDENCE'); } }
     const creator = structuredClone(before);
     for (const name of m.services)
-      creator.services[name].image = containers[name].Config.Image;
+      if (containers[name]) creator.services[name].image = containers[name].Config.Image;
     // Re-hash Compose's escaped, resolved round-trip data without rereading env
     // files. Compose consumes its own doubled-dollar escaping exactly once.
     // This is config inspection only; every `up` still uses exactly five files.
@@ -1397,8 +1404,10 @@ function createTool(options = {}) {
         }),
     );
     for (const name of m.services) {
-      const c = containers[name],
-        labels = c.Config.Labels;
+      const c = containers[name];
+      if (!c && backendRollback && name === 'backend') continue;
+      if (backendRollback === 'protected' && name === 'backend') continue;
+      const labels = c.Config.Labels;
       check(
         labels['com.docker.compose.config-hash'] === creatorHashes[name] &&
           HEX.test(creatorHashes[name]),
@@ -1438,6 +1447,7 @@ function createTool(options = {}) {
       networks[name] = n;
     }
     for (const [name, c] of Object.entries(containers)) {
+      if (backendRollback === 'protected' && name === 'backend') continue;
       const expected = Object.keys(before.services[name].networks)
         .map((n) => before.networks[n].name)
         .sort();
@@ -1462,7 +1472,7 @@ function createTool(options = {}) {
           );
       }
     }
-    if (containers.backend.State.Running)
+    if (containers.backend?.State.Running && backendRollback !== 'protected')
       check(
         containers.backend.NetworkSettings.Networks[
           networks.proxy_link.Name
@@ -1470,9 +1480,9 @@ function createTool(options = {}) {
         'RUNTIME_PROXY_ALIAS',
       );
     check(
-      containers.backend.Config.Env.includes(
+      (!containers.backend || backendRollback === 'protected' || containers.backend.Config.Env.includes(
         `HOI4_TRUSTED_PROXY_CIDRS=${m.security.edgeIpv4}/32`,
-      ) &&
+      )) &&
         containers.edge.Config.Env.includes(
           'HOI4_BACKEND_UPSTREAM=backend-proxy:3001',
         ),
@@ -1497,7 +1507,7 @@ function createTool(options = {}) {
     const proxy = networks.proxy_link;
     const feedGuard = m.infrastructure.feedGuard;
     const expectedMembers = [containers.backend, edge]
-      .filter((c) => c.State.Running)
+      .filter((c) => c?.State.Running)
       .map((c) => c.Id);
     if (feedGuard) expectedMembers.push(feedGuard.container.id);
     equal(
@@ -1990,7 +2000,15 @@ function createTool(options = {}) {
       }
     });
   }
-  return { plan, activate, rollback, planRecovery, recover };
+  function inspectBackendRollback(m, incident, protectedOnly = false) {
+    recoveryEvidence(m, incident);
+    const snapshot = collect(m, null, protectedOnly ? 'protected' : true);
+    for (const name of SERVICES.filter((service) => service !== 'backend'))
+      equal(containerRecord(snapshot.containers[name]), m.baselineContainers[name], 'PROTECTED_CONTAINER_DRIFT');
+    return snapshot;
+  }
+  return { plan, activate, rollback, planRecovery, recover, inspectBackendRollback,
+    checkBackendRollbackIncident: recoveryEvidence };
 }
 function main(argv) {
   check(argv.length >= 2, 'USAGE_plan_OR_activate_OR_rollback_MANIFEST');
@@ -2034,6 +2052,8 @@ module.exports = {
   containerRecord,
   feedGuardRecord,
   containerFingerprint,
+  baselineRuntimeFingerprint,
+  runtimeFieldHashes,
   runtimeFingerprintDifferences,
   networkFingerprint,
   volumeFingerprint,
@@ -2044,6 +2064,8 @@ module.exports = {
   sanitizedEnvironment,
   runtimeModel,
   mutationProcess,
+  writePrivateJson,
+  runDocker,
   validateAncestors,
   regular,
   readProtected,

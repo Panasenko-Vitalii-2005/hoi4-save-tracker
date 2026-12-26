@@ -103,28 +103,21 @@ function supervise(spec, dependencies = {}) {
 }
 async function main() {
   const spec = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const release = spec.args?.[0] === 'compose' &&
+    JSON.stringify(spec.args.slice(-11, -1)) ===
+      JSON.stringify([
+        'up', '-d', '--no-deps', '--no-build', '--pull', 'never',
+        '--force-recreate', '--wait', '--wait-timeout', '90',
+      ]) &&
+    ['backend', 'frontend'].includes(spec.args.at(-1)) &&
+    spec.args.filter((v) => v === '-f').length === 5;
   if (
     process.platform !== 'linux' ||
     typeof spec.context !== 'string' ||
     !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(spec.context) ||
     !Array.isArray(spec.args) ||
     !spec.args.every((s) => typeof s === 'string' && !s.includes('\0')) ||
-    spec.args[0] !== 'compose' ||
-    JSON.stringify(spec.args.slice(-11, -1)) !==
-      JSON.stringify([
-        'up',
-        '-d',
-        '--no-deps',
-        '--no-build',
-        '--pull',
-        'never',
-        '--force-recreate',
-        '--wait',
-        '--wait-timeout',
-        '90',
-      ]) ||
-    !['backend', 'frontend'].includes(spec.args.at(-1)) ||
-    spec.args.filter((v) => v === '-f').length !== 5 ||
+    !(spec.backendRollback ? backendRollbackArgs(spec) : release) ||
     !Number.isInteger(spec.timeout) ||
     spec.timeout < 1 ||
     spec.timeout > 120000
@@ -138,7 +131,29 @@ async function main() {
   process.stdout.on('error', () => {});
   process.stdout.write(JSON.stringify(result));
 }
-module.exports = { supervise };
+function backendRollbackArgs(spec) {
+  const policy = spec.backendRollback;
+  if (spec.compatibilityProfile !== undefined || !policy || !Array.isArray(spec.args)) return false;
+  const exact = (args) => JSON.stringify(args) === JSON.stringify(spec.args);
+  if (policy.action === 'stop' || policy.action === 'start') {
+    if (!/^[a-f0-9]{64}$/.test(policy.containerId)) return false;
+    return policy.action === 'stop'
+      ? exact(['container', 'stop', '--time', '75', policy.containerId])
+      : exact(['container', 'start', policy.containerId]);
+  }
+  const abs = (value) => typeof value === 'string' && value.startsWith('/') &&
+    require('node:path').posix.resolve(value) === value;
+  return policy.action === 'create' && /^[a-z0-9][a-z0-9_-]{0,62}$/.test(policy.project) &&
+    abs(policy.projectDirectory) && abs(policy.envFile) &&
+    Array.isArray(policy.files) && policy.files.length === 5 &&
+    new Set(policy.files).size === 5 && policy.files.every(abs) &&
+    exact([
+      'compose', '--project-directory', policy.projectDirectory, '--project-name', policy.project,
+      '--env-file', policy.envFile, ...policy.files.flatMap((file) => ['-f', file]),
+      'up', '--no-start', '--no-deps', '--no-build', '--pull', 'never', '--force-recreate', 'backend',
+    ]);
+}
+module.exports = { supervise, backendRollbackArgs };
 if (require.main === module)
   main().catch(() => {
     process.exitCode = 1;
