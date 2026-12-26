@@ -11,6 +11,7 @@ const {
   ReleaseError,
   sanitizedEnvironment,
   hash,
+  feedGuardRecord,
 } = require('./verify-release-plan.cjs');
 const upCalls = (f) => f.calls.filter((c) => c.includes('up'));
 function use(t, services) {
@@ -147,6 +148,135 @@ function feedGuardRoute(f) {
 function pinCaddy(f, adapted = f.caddy, active = f.caddy) {
   f.manifest.security.adaptedConfigSha256 = hash(adapted);
   f.manifest.security.activeConfigSha256 = hash(active);
+}
+function useFeedGuard(t) {
+  const f = use(t, ['backend', 'frontend']);
+  feedGuardRoute(f);
+  pinCaddy(f);
+  const proxy = f.networks.proxy_link;
+  const attachment = {
+    NetworkID: proxy.Id,
+    EndpointID: id('feedguard-endpoint'),
+    IPAddress: '10.253.250.9',
+    IPPrefixLen: 28,
+    DNSNames: ['feedguard-static'],
+  };
+  const feedGuard = {
+    ...structuredClone(f.containers.frontend),
+    Id: id('feedguard-container'),
+    Name: '/feedguard-static',
+    Image: image('feedguard'),
+    NetworkSettings: { Networks: { [proxy.Name]: attachment } },
+  };
+  feedGuard.Config.Labels = null;
+  const endpoints = {
+    [feedGuard.Id]: {
+      Name: 'feedguard-static',
+      EndpointID: attachment.EndpointID,
+      IPv4Address: '10.253.250.9/28',
+    },
+  };
+  const record = () => feedGuardRecord(feedGuard, { ...proxy, Containers: endpoints });
+  f.manifest.infrastructure.feedGuard = record();
+  const docker = (m, args, ...rest) => {
+    if (args[0] === 'inspect' && args[2] === 'container')
+      return JSON.stringify([feedGuard]);
+    const result = f.docker(m, args, ...rest);
+    if (args[0] !== 'network' || args[2] !== proxy.Id) return result;
+    const [network] = JSON.parse(result);
+    Object.assign(network.Containers, endpoints);
+    return JSON.stringify([network]);
+  };
+  return {
+    ...f, attachment, feedGuard, endpoints, record, docker,
+    tool: createTool({ docker, locks: (_m, op) => op() }),
+  };
+}
+test('dedicated proxy network accepts the original backend and edge pair', (t) => {
+  const f = use(t);
+  assert.equal(f.tool.plan(f.manifest).outcome, 'PLAN');
+  assert.equal(upCalls(f).length, 0);
+});
+test('FeedGuard membership requires a separate pin and the Caddy route approval', (t) => {
+  const f = useFeedGuard(t);
+  const approved = structuredClone(f.manifest);
+  assert.equal(f.tool.plan(approved).outcome, 'PLAN');
+  delete f.manifest.security.allowFeedGuardRoute;
+  assert.throws(() => f.tool.plan(f.manifest), { code: 'FEEDGUARD_MEMBERSHIP_APPROVAL' });
+  delete approved.infrastructure.feedGuard;
+  assert.throws(() => f.tool.plan(approved), { code: 'PROXY_MEMBERSHIP_DRIFT' });
+  assert.equal(upCalls(f).length, 0);
+});
+for (const [name, drift, code] of [
+  ['unexpected extra container', (f) => {
+    f.endpoints[id('unrelated')] = { Name: 'unrelated' };
+  }, 'PROXY_MEMBERSHIP_DRIFT'],
+  ['same name on a different container', (f) => {
+    const oldId = f.feedGuard.Id;
+    f.feedGuard.Id = id('replacement');
+    f.endpoints[f.feedGuard.Id] = f.endpoints[oldId];
+    delete f.endpoints[oldId];
+  }, 'PROXY_MEMBERSHIP_DRIFT'],
+  ['inspect returns a different ID from the approved endpoint', (f) => {
+    f.feedGuard.Id = id('replacement');
+  }, 'FEEDGUARD_CONTAINER_DRIFT'],
+  ['missing FeedGuard network member', (f) => {
+    delete f.endpoints[f.feedGuard.Id];
+  }, 'PROXY_MEMBERSHIP_DRIFT'],
+  ['restart under the same container ID', (f) => {
+    f.feedGuard.State.StartedAt = 'restarted';
+    f.feedGuard.RestartCount++;
+  }, 'FEEDGUARD_CONTAINER_DRIFT'],
+  ['configuration change under the same container ID', (f) => {
+    f.feedGuard.HostConfig.RestartPolicy = { Name: 'always' };
+  }, 'FEEDGUARD_CONTAINER_DRIFT'],
+  ['reattachment of the same container to the same address', (f) => {
+    f.attachment.EndpointID = id('new-endpoint');
+    f.endpoints[f.feedGuard.Id].EndpointID = f.attachment.EndpointID;
+  }, 'FEEDGUARD_ATTACHMENT_DRIFT'],
+  ['backend alias impersonation', (f) => {
+    f.attachment.DNSNames.push('backend-proxy');
+  }, 'RUNTIME_PROXY_ALIAS'],
+]) {
+  test(`FeedGuard plan rejects ${name}`, (t) => {
+    const f = useFeedGuard(t);
+    drift(f);
+    assert.throws(() => f.tool.plan(f.manifest), { code });
+    assert.equal(upCalls(f).length, 0);
+  });
+}
+test('activation and rollback recreate only app services with FeedGuard pinned', (t) => {
+  const f = useFeedGuard(t);
+  const original = f.record();
+  const plan = f.tool.plan(f.manifest);
+  assert.equal(f.tool.activate(f.manifest, plan.token).outcome, 'ACTIVATED');
+  assert.deepEqual(f.record(), original);
+  assert.equal(f.tool.rollback(f.manifest).outcome, 'ROLLED_BACK');
+  assert.deepEqual(f.record(), original);
+  assert.deepEqual(upCalls(f).map((args) => args.at(-1)), [
+    'backend', 'frontend', 'frontend', 'backend',
+  ]);
+});
+for (const action of ['activate', 'rollback']) {
+  test(`FeedGuard disappearance during ${action} fences further recreation`, (t) => {
+    const f = useFeedGuard(t);
+    const plan = f.tool.plan(f.manifest);
+    if (action === 'rollback') f.tool.activate(f.manifest, plan.token);
+    const before = upCalls(f).length;
+    const tool = createTool({
+      locks: (_m, op) => op(),
+      docker: (m, args, ...rest) => {
+        const result = f.docker(m, args, ...rest);
+        if (args.includes('up')) delete f.endpoints[f.feedGuard.Id];
+        return result;
+      },
+    });
+    assert.throws(() => tool[action](f.manifest, plan.token), {
+      code: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED',
+    });
+    assert.equal(upCalls(f).length, before + 1);
+    assert(fs.existsSync(`${f.manifest.locks.deployment}.operation.json`));
+  });
 }
 test('Caddy FeedGuard approval accepts the literal path and Caddy handle_path shape', async (t) => {
   for (const scoped of [false, true]) {

@@ -1,4 +1,4 @@
-/* Opt-in LOCAL Docker rehearsal. No pulls/builds/deletions, production data or DB. */
+/* Opt-in LOCAL Docker rehearsal with synthetic data and preloaded images. */
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -6,10 +6,12 @@ const os = require('node:os');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
 const {
   createTool,
   hash,
   containerRecord,
+  feedGuardRecord,
   networkFingerprint,
   volumeFingerprint,
   sanitizedEnvironment,
@@ -17,8 +19,12 @@ const {
 const { range } = require('./verify-trusted-proxy-compose.cjs');
 const repo = path.resolve(__dirname, '../..');
 const project = `hoi4-release-test-${randomUUID().slice(0, 8)}`;
+const withFeedGuard = process.argv[5] === '--with-feedguard';
+const feedGuardName = 'feedguard-static';
+const feedGuardBody = '<fixture>isolated FeedGuard</fixture>';
 let phase = 'preflight';
 let created = false;
+let feedGuardId;
 let root;
 let m;
 const context =
@@ -81,13 +87,13 @@ function write(name, value) {
 }
 async function main() {
   if (
-    process.argv.length !== 5 ||
+    !(process.argv.length === 5 || (process.argv.length === 6 && withFeedGuard)) ||
     process.argv[2] !== '--run' ||
     process.argv[3] !== '--expect-daemon' ||
     !/^[a-zA-Z0-9:-]+$/.test(process.argv[4])
   ) {
     console.log(
-      'NOT EXECUTED: use node server/scripts/test-release-docker.cjs --run --expect-daemon <approved-isolated-daemon-ID>',
+      'NOT EXECUTED: use node server/scripts/test-release-docker.cjs --run --expect-daemon <approved-isolated-daemon-ID> [--with-feedguard]',
     );
     process.exitCode = 2;
     return;
@@ -128,11 +134,20 @@ async function main() {
       '',
       'Fresh isolated project required',
     );
+  if (withFeedGuard)
+    assert.equal(
+      docker(m, ['ps', '--all', '--quiet', '--filter', `name=^/${feedGuardName}$`]),
+      '',
+      'FeedGuard fixture name must be unused on the isolated daemon',
+    );
   const [old] = json(['image', 'inspect', 'node:22-alpine']);
   // Local development test image is used ONLY as a second Node runtime. Its app
   // is not started: entrypoint, environment, mounts and command are synthetic.
   const [next] = json(['image', 'inspect', 'save-tracker-backend-test']);
   const [edgeImage] = json(['image', 'inspect', 'caddy:2.10-alpine']);
+  const [postgresImage] = withFeedGuard
+    ? json(['image', 'inspect', 'postgres:17-alpine'])
+    : [];
   assert.notEqual(old.Id, next.Id);
   assert.deepEqual(
     next.Config,
@@ -165,9 +180,12 @@ async function main() {
   );
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'hoi4-release-docker-'));
   fs.chmodSync(root, 0o700);
+  const feedGuardRoute = withFeedGuard
+    ? ` handle_path /feedguard/* {\n reverse_proxy ${feedGuardName}:8080\n }\n`
+    : '';
   const caddyFile = write(
     'Caddyfile',
-    '{\n admin off\n}\n:8080 {\n handle /api/* {\n reverse_proxy backend-proxy:3001\n }\n handle {\n reverse_proxy frontend:80\n }\n}\n',
+    `{\n admin off\n}\n:8080 {\n handle /api/* {\n reverse_proxy backend-proxy:3001\n }\n${feedGuardRoute} handle {\n reverse_proxy frontend:80\n }\n}\n`,
   );
   const server = write(
     'server.cjs',
@@ -210,6 +228,36 @@ async function main() {
       retries: 20,
     },
   });
+  const postgres = withFeedGuard
+    ? {
+        image: postgresImage.Id,
+        environment: {
+          POSTGRES_USER: 'release_rehearsal',
+          POSTGRES_DB: 'release_rehearsal',
+          POSTGRES_PASSWORD: randomUUID(),
+        },
+        networks: ['database'],
+        volumes: ['db:/var/lib/postgresql/data'],
+        healthcheck: {
+          test: [
+            'CMD', 'pg_isready', '-h', '127.0.0.1',
+            '-U', 'release_rehearsal', '-d', 'release_rehearsal',
+          ],
+          interval: '1s',
+          timeout: '2s',
+          retries: 30,
+        },
+      }
+    : {
+        image: old.Id,
+        entrypoint: ['node'],
+        command: [
+          '-e',
+          "setInterval(()=>{},100000);process.on('SIGTERM',()=>process.exit(0))",
+        ],
+        networks: ['database'],
+        volumes: ['db:/fixture-db'],
+      };
   const base = {
     services: {
       backend: nodeService(
@@ -237,18 +285,10 @@ async function main() {
             read_only: true,
           },
           'caddy-config:/config',
+          ...(withFeedGuard ? ['caddy-data:/data'] : []),
         ],
       },
-      postgres: {
-        image: old.Id,
-        entrypoint: ['node'],
-        command: [
-          '-e',
-          "setInterval(()=>{},100000);process.on('SIGTERM',()=>process.exit(0))",
-        ],
-        networks: ['database'],
-        volumes: ['db:/fixture-db'],
-      },
+      postgres,
       migrate: {
         image: old.Id,
         entrypoint: ['node'],
@@ -266,7 +306,12 @@ async function main() {
         ipam: { config: [{ subnet: `${prefix}.32/28` }] },
       },
     },
-    volumes: { history: {}, db: {}, 'caddy-config': {} },
+    volumes: {
+      history: {},
+      db: {},
+      'caddy-config': {},
+      ...(withFeedGuard ? { 'caddy-data': {} } : {}),
+    },
   };
   const files = [
     write('docker-compose.yml', base),
@@ -334,6 +379,20 @@ async function main() {
   );
   const before = json(compose(files, ['config', '--format', 'json']));
   const after = json(compose(candidate, ['config', '--format', 'json']));
+  const proxyName = before.networks.proxy_link.name;
+  if (withFeedGuard) {
+    phase = 'isolated FeedGuard fixture startup';
+    const feedGuardServer = `require('node:http').createServer((req, res) => {
+      if (req.url !== '/fixture.xml') { res.writeHead(404).end(); return; }
+      res.writeHead(200, {'content-type': 'application/xml'}).end(${JSON.stringify(feedGuardBody)});
+    }).listen(8080, '0.0.0.0');`;
+    feedGuardId = docker(m, [
+      'run', '-d', '--pull', 'never', '--name', feedGuardName,
+      '--label', `hoi4.release.rehearsal=${project}`, '--network', proxyName,
+      '--entrypoint', 'node', old.Id, '-e', feedGuardServer,
+    ]);
+    assert.match(feedGuardId, /^[a-f0-9]{64}$/);
+  }
   const ids = docker(m, [
     'ps',
     '--all',
@@ -365,6 +424,78 @@ async function main() {
     'cat',
     '/config/caddy/autosave.json',
   ]);
+  const currentFeedGuard = () => feedGuardRecord(
+    json(['inspect', '--type', 'container', feedGuardId])[0],
+    json(['network', 'inspect', proxyName])[0],
+  );
+  const baselineFeedGuard = withFeedGuard ? currentFeedGuard() : undefined;
+  const assertFeedGuardRoute = () => assert.equal(
+    docker(m, [
+      'exec', containers.edge.Id, 'wget', '-T', '2', '-qO-',
+      'http://localhost:8080/feedguard/fixture.xml',
+    ], 5000),
+    feedGuardBody,
+  );
+  const psql = (sql, readOnly = false) =>
+    docker(m, [
+      'exec',
+      ...(readOnly ? ['--env', 'PGOPTIONS=-c default_transaction_read_only=on'] : []),
+      containers.postgres.Id,
+      'psql', '-XwAt', '-v', 'ON_ERROR_STOP=1',
+      '-U', 'release_rehearsal', '-d', 'release_rehearsal', '-c', sql,
+    ], 5000);
+  const databaseCheckpoint = () => psql(
+    'SHOW transaction_read_only; SELECT system_identifier FROM pg_control_system(); ' +
+    'SELECT id, marker FROM release_fixture ORDER BY id;',
+    true,
+  );
+  const historyMarker = '/app/data/release-fixture.txt';
+  let baselineDatabase;
+  const assertProtectedFixtures = () => {
+    if (!withFeedGuard) return;
+    assert.deepEqual(currentFeedGuard(), baselineFeedGuard);
+    assertFeedGuardRoute();
+    assert.deepEqual(
+      containerRecord(json(['inspect', containers.postgres.Id])[0]),
+      containerRecord(containers.postgres),
+    );
+    assert.equal(databaseCheckpoint(), baselineDatabase);
+    for (const volume of Object.values(m.infrastructure.volumes)) {
+      assert.equal(
+        volumeFingerprint(json(['volume', 'inspect', volume.name])[0]),
+        volume.sha256,
+      );
+    }
+    const backendId = docker(m, compose(m.compose.baselineFiles, ['ps', '--quiet', 'backend']));
+    assert.equal(
+      docker(m, ['exec', backendId, 'cat', historyMarker]),
+      project,
+    );
+  };
+  if (withFeedGuard) {
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        assertFeedGuardRoute();
+        break;
+      } catch (error) {
+        if (Date.now() >= deadline) throw error;
+        await delay(250);
+      }
+    }
+    phase = 'isolated PostgreSQL and history checkpoints';
+    psql(
+      'CREATE TABLE release_fixture (id integer PRIMARY KEY, marker text NOT NULL); ' +
+      "INSERT INTO release_fixture VALUES (1, 'before-release');",
+    );
+    baselineDatabase = databaseCheckpoint();
+    assert.match(baselineDatabase, /^on\r?\n\d+\r?\n1\|before-release$/);
+    docker(m, [
+      'exec', containers.backend.Id, 'node', '-e',
+      "require('node:fs').writeFileSync(process.argv[1], process.argv[2], { flag: 'wx' })",
+      historyMarker, project,
+    ]);
+  }
   const stateDirectory = path.join(root, 'receipts');
   fs.mkdirSync(stateDirectory, { mode: 0o700 });
   m = {
@@ -404,6 +535,7 @@ async function main() {
       Object.entries(containers).map(([s, c]) => [s, containerRecord(c)]),
     ),
     infrastructure: {
+      ...(withFeedGuard ? { feedGuard: baselineFeedGuard } : {}),
       networks: Object.fromEntries(
         Object.entries(before.networks).map(([name, spec]) => {
           const [n] = json(['network', 'inspect', spec.name]);
@@ -418,6 +550,7 @@ async function main() {
       ),
     },
     security: {
+      ...(withFeedGuard ? { allowFeedGuardRoute: true } : {}),
       edgeIpv4: `${prefix}.2`,
       subnet: `${prefix}.0/28`,
       dynamicRange: `${prefix}.8/29`,
@@ -428,7 +561,7 @@ async function main() {
     },
     migration: {
       decision: 'compatible-no-migrations',
-      evidence: 'synthetic-no-database',
+      evidence: withFeedGuard ? 'synthetic-postgres-17' : 'synthetic-no-database',
       rollbackCompatible: true,
     },
     rollback: { releaseId: 'isolated-old' },
@@ -448,9 +581,12 @@ async function main() {
   const tool = createTool({ docker, locks: (_m, op) => op() });
   phase = 'real release planning';
   const plan = tool.plan(m);
+  assert.equal(plan.outcome, 'PLAN');
   assert.deepEqual(plan.changes, ['backend']);
+  assertProtectedFixtures();
   phase = 'real backend activation';
   assert.equal(tool.activate(m, plan.token).outcome, 'ACTIVATED');
+  assertProtectedFixtures();
   assert.equal(tool.activate(m, tool.plan(m).token).outcome, 'NO_OP');
   assert(
     docker(m, [
@@ -472,6 +608,7 @@ async function main() {
   );
   phase = 'real scoped rollback';
   assert.equal(tool.rollback(m).outcome, 'ROLLED_BACK');
+  assertProtectedFixtures();
   const freshRecords = () =>
     Object.fromEntries(
       json([
@@ -516,7 +653,9 @@ async function main() {
     json(compose(m.compose.candidateFiles, ['config', '--format', 'json'])),
   );
   assert.equal(tool.activate(m, tool.plan(m).token).outcome, 'ACTIVATED');
+  assertProtectedFixtures();
   assert.equal(tool.rollback(m).outcome, 'ROLLED_BACK');
+  assertProtectedFixtures();
   phase = 'real scoped automatic rollback with injected post-up error';
   m.releaseId = 'isolated-failure';
   m.baselineContainers = freshRecords();
@@ -539,6 +678,7 @@ async function main() {
   const failed = failing.activate(m, failing.plan(m).token);
   assert.equal(failed.outcome, 'ROLLED_BACK');
   assert.equal(failed.activationFailed, true);
+  assertProtectedFixtures();
   for (const [nid, fingerprint] of originalNetworks)
     assert.equal(
       networkFingerprint(json(['network', 'inspect', nid])[0]),
@@ -548,6 +688,10 @@ async function main() {
   console.log(
     'PASS real isolated backend/frontend activation, repeated no-op, explicit and injected-failure rollback, Caddy routing and retained infrastructure (host lock adapter doubled)',
   );
+  if (withFeedGuard) {
+    console.log('PASS FeedGuard container, proxy endpoint and XML response retained');
+    console.log('PASS PostgreSQL container, cluster and fixture row, protected volume identities and history marker retained');
+  }
 }
 main()
   .catch((error) => {
@@ -557,6 +701,14 @@ main()
     process.exitCode = 1;
   })
   .finally(() => {
+    if (/^[a-f0-9]{64}$/.test(feedGuardId || '')) {
+      try {
+        docker(m, ['stop', feedGuardId]);
+      } catch {
+        console.error('FeedGuard fixture stop failed; inspect the retained container manually');
+        process.exitCode = 1;
+      }
+    }
     if (created && m?.compose?.baselineFiles) {
       try {
         docker(

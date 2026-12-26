@@ -22,7 +22,8 @@ const ID = /^sha256:[a-f0-9]{64}$/;
 const HEX = /^[a-f0-9]{64}$/;
 const REF = /^[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
 const FEEDGUARD_PATH = '/feedguard/*';
-const FEEDGUARD_UPSTREAM = 'feedguard-static:8080';
+const FEEDGUARD_NAME = 'feedguard-static';
+const FEEDGUARD_UPSTREAM = `${FEEDGUARD_NAME}:8080`;
 const RUNTIME_METADATA_KEYS = {
   backend: ['NODE_VERSION'],
   frontend: ['NGINX_VERSION', 'ACME_VERSION', 'NJS_VERSION', 'NJS_RELEASE'],
@@ -204,6 +205,28 @@ function privateDirectory(dir) {
     );
   }
 }
+function validateContainerRecord(c) {
+  keys(c, [
+    'id',
+    'imageId',
+    'configurationSha256',
+    'startedAt',
+    'restartCount',
+    'status',
+    'exitCode',
+  ]);
+  check(
+    HEX.test(c.id) && ID.test(c.imageId) && HEX.test(c.configurationSha256),
+    'BASELINE_CONTAINER',
+  );
+  check(
+    typeof c.startedAt === 'string' &&
+      Number.isInteger(c.restartCount) &&
+      ['running', 'exited'].includes(c.status) &&
+      Number.isInteger(c.exitCode),
+    'BASELINE_CONTAINER',
+  );
+}
 function validateManifest(m) {
   keys(m, [
     'schemaVersion',
@@ -322,29 +345,30 @@ function validateManifest(m) {
     'AUTHORIZED_SERVICES',
   );
   keys(m.baselineContainers, SERVICES);
-  for (const c of Object.values(m.baselineContainers)) {
-    keys(c, [
-      'id',
-      'imageId',
-      'configurationSha256',
-      'startedAt',
-      'restartCount',
-      'status',
-      'exitCode',
-    ]);
+  for (const c of Object.values(m.baselineContainers)) validateContainerRecord(c);
+  const hasFeedGuard = Object.hasOwn(m.infrastructure ?? {}, 'feedGuard');
+  keys(m.infrastructure, [
+    'networks',
+    'volumes',
+    ...(hasFeedGuard ? ['feedGuard'] : []),
+  ]);
+  if (hasFeedGuard) {
+    const { feedGuard } = m.infrastructure;
+    keys(feedGuard, ['container', 'attachmentSha256']);
+    validateContainerRecord(feedGuard.container);
     check(
-      HEX.test(c.id) && ID.test(c.imageId) && HEX.test(c.configurationSha256),
-      'BASELINE_CONTAINER',
-    );
-    check(
-      typeof c.startedAt === 'string' &&
-        Number.isInteger(c.restartCount) &&
-        ['running', 'exited'].includes(c.status) &&
-        Number.isInteger(c.exitCode),
-      'BASELINE_CONTAINER',
+      m.security?.allowFeedGuardRoute === true &&
+        !m.compatibilityProfile &&
+        feedGuard.container.status === 'running' &&
+        typeof feedGuard.container.id === 'string' &&
+        Object.values(m.baselineContainers).every(
+          (c) => c.id !== feedGuard.container.id,
+        ) &&
+        typeof feedGuard.attachmentSha256 === 'string' &&
+        HEX.test(feedGuard.attachmentSha256),
+      'FEEDGUARD_MEMBERSHIP_APPROVAL',
     );
   }
-  keys(m.infrastructure, ['networks', 'volumes']);
   keys(m.infrastructure.networks, ['application', 'database', 'proxy_link']);
   for (const n of Object.values(m.infrastructure.networks)) {
     keys(n, ['id', 'sha256']);
@@ -698,6 +722,36 @@ function containerRecord(c) {
     restartCount: c.RestartCount,
     status: c.State.Status,
     exitCode: c.State.ExitCode,
+  };
+}
+function feedGuardRecord(c, network) {
+  check(
+    c?.Name === `/${FEEDGUARD_NAME}` &&
+      c.State.Running &&
+      c.State.Status === 'running' &&
+      !c.State.Paused &&
+      !c.State.Restarting,
+    'FEEDGUARD_CONTAINER_DRIFT',
+  );
+  const networks = c.NetworkSettings.Networks;
+  const attachment = networks[network.Name];
+  const endpoint = network.Containers?.[c.Id];
+  check(
+    Object.keys(networks).length === 1 &&
+      attachment?.NetworkID === network.Id &&
+      HEX.test(attachment.EndpointID) &&
+      endpoint?.EndpointID === attachment.EndpointID &&
+      endpoint.Name === FEEDGUARD_NAME,
+    'FEEDGUARD_ATTACHMENT_DRIFT',
+  );
+  check(
+    !attachment.Aliases?.includes('backend-proxy') &&
+      !attachment.DNSNames?.includes('backend-proxy'),
+    'RUNTIME_PROXY_ALIAS',
+  );
+  return {
+    container: containerRecord(c),
+    attachmentSha256: hash({ attachment, endpoint }),
   };
 }
 function networkFingerprint(n) {
@@ -1367,14 +1421,32 @@ function createTool(options = {}) {
         m.security.edgeIpv4,
       'EDGE_ADDRESS_DRIFT',
     );
+    const proxy = networks.proxy_link;
+    const feedGuard = m.infrastructure.feedGuard;
+    const expectedMembers = [containers.backend, edge]
+      .filter((c) => c.State.Running)
+      .map((c) => c.Id);
+    if (feedGuard) expectedMembers.push(feedGuard.container.id);
     equal(
-      Object.keys(networks.proxy_link.Containers || {}).sort(),
-      [containers.backend, edge]
-        .filter((c) => c.State.Running)
-        .map((c) => c.Id)
-        .sort(),
+      Object.keys(proxy.Containers || {}).sort(),
+      expectedMembers.sort(),
       'PROXY_MEMBERSHIP_DRIFT',
     );
+    if (feedGuard) {
+      // Resolve by the approved full ID, independently of the network member name.
+      const members = json(m, ['inspect', '--type', 'container', feedGuard.container.id]);
+      check(
+        members.length === 1 && members[0]?.Id === feedGuard.container.id,
+        'FEEDGUARD_CONTAINER_DRIFT',
+      );
+      const actual = feedGuardRecord(members[0], proxy);
+      equal(actual.container, feedGuard.container, 'FEEDGUARD_CONTAINER_DRIFT');
+      equal(
+        actual.attachmentSha256,
+        feedGuard.attachmentSha256,
+        'FEEDGUARD_ATTACHMENT_DRIFT',
+      );
+    }
     const adapted = json(m, [
       'exec',
       edge.Id,
@@ -1704,6 +1776,7 @@ module.exports = {
   validateConfigs,
   hash,
   containerRecord,
+  feedGuardRecord,
   containerFingerprint,
   networkFingerprint,
   volumeFingerprint,

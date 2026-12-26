@@ -111,6 +111,43 @@ dynamic upstreams, rewriters outside the FeedGuard route, and FeedGuard proxies
 under error or response handlers are refused. Basic Auth, trusted proxy and
 reverse-proxy header checks still apply to the full configuration.
 
+If the existing `feedguard-static` container is attached to `proxy_link`, add
+exactly one optional entry under `infrastructure` in the protected manifest.
+The Caddy route approval is required but does not by itself approve network
+membership.
+
+```json
+{
+  "feedGuard": {
+    "container": {
+      "id": "REPLACE_FULL_CONTAINER_ID",
+      "imageId": "sha256:REPLACE_IMAGE_ID",
+      "configurationSha256": "REPLACE_SHA256",
+      "startedAt": "REPLACE_STARTED_AT",
+      "restartCount": 0,
+      "status": "running",
+      "exitCode": 0
+    },
+    "attachmentSha256": "REPLACE_SHA256"
+  }
+}
+```
+
+Derive this entry with `feedGuardRecord(containerInspect, proxyNetworkInspect)`,
+exported by the verifier. Pass it the full-ID container inspect object and the
+proxy network inspect object from the approved local daemon. Keep raw Docker
+JSON private and use only the returned record in the manifest. Verify that
+the container is named `feedguard-static`, runs outside the release Compose
+project and is attached only to `proxy_link`.
+
+The attachment fingerprint covers both Docker's container-side attachment and
+network-side endpoint. The verifier checks the exact proxy member IDs and the
+approved FeedGuard record before recreation and after each successful service
+recreation during activation and rollback. The manifest binds that approval to
+the plan and receipt. Any unexpected member, missing FeedGuard, replacement,
+restart or reattachment fails closed. Omit `infrastructure.feedGuard` for the
+original backend/edge proxy network.
+
 1. Review and finalize the verifier change before building a new toolchain.
    Record the reviewed operations revision, the new verifier SHA-256 and the
    exact six script hashes and Node executable SHA-256. Use the authenticated
@@ -475,7 +512,8 @@ node server/scripts/test-release-docker.cjs --run --expect-daemon <approved-isol
 ```
 
 The opt-in Docker harness uses a fresh local project, no published ports, no real
-database/migration, synthetic configuration and existing local Node/Caddy images.
+migration, synthetic configuration and existing local Node/Caddy images. The
+default mode uses a placeholder database service.
 `save-tracker-backend-test` is used only as a second generic Node runtime; its app
 is not run. No pulls, builds or cleanup/pruning commands occur; only the intended
 application-container replacements remove prior containers. Networks, volumes
@@ -489,3 +527,18 @@ label merely to change its ID. The host lock adapter is doubled; an actual
 Linux-container probe independently exercises both flock conflicts and release.
 This does not replace a complete Linux operator-CLI maintenance rehearsal or
 production HTTPS/authentication acceptance.
+
+Pass `--with-feedguard` after the daemon ID to rehearse the shared proxy
+topology on the approved isolated Linux daemon. The harness requires the name
+`feedguard-static` to be unused. It starts a standalone synthetic XML server
+using the local Node fixture image, with only the new project's internal proxy
+network attached and no published ports or production mounts. Caddy serves
+`/feedguard/fixture.xml`. The harness verifies the response, container record
+and endpoint across backend and frontend activation, explicit rollback and
+injected-failure rollback. This mode also requires a preloaded
+`postgres:17-alpine` image. It verifies the PostgreSQL container record,
+cluster identifier and a synthetic row with read-only SQL, the identity of all
+declared volumes and a marker in the history volume. The database and history
+markers are written only during setup to newly created project volumes. The
+harness stops the fixture by its own container ID and retains the isolated
+project for inspection.
