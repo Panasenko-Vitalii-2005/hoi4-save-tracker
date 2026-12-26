@@ -105,7 +105,7 @@ function verifyRuntimeService(
   compose,
   helpers,
 ) {
-  const { check, equal } = helpers;
+  const { check, equal, scopedDependencies } = helpers;
   check(
     Object.keys(service).every((k) => SERVICE_FIELDS.has(k)),
     'UNVERIFIABLE_RUNTIME_SETTING',
@@ -400,14 +400,17 @@ function verifyRuntimeService(
         `${dep}:${value.condition || 'service_started'}:${Boolean(value.restart)}`,
     )
     .sort();
-  equal(
-    (config.Labels?.['com.docker.compose.depends_on'] || '')
-      .split(',')
-      .filter(Boolean)
-      .sort(),
-    dependencies,
-    'BASELINE_RUNTIME_DEPENDENCIES',
-  );
+  const dependencyLabel = config.Labels?.['com.docker.compose.depends_on'];
+  if (scopedDependencies) {
+    // Compose 5.5.1 writes a present, empty label for single-service --no-deps.
+    check(dependencyLabel === '', 'BASELINE_RUNTIME_DEPENDENCIES');
+  } else {
+    equal(
+      (dependencyLabel || '').split(',').filter(Boolean).sort(),
+      dependencies,
+      'BASELINE_RUNTIME_DEPENDENCIES',
+    );
+  }
   for (const [dep, value] of Object.entries(service.depends_on || {})) {
     check(
       Object.keys(value).every((k) =>

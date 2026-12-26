@@ -241,6 +241,20 @@ Compose dependencies are not Docker runtime dependencies: their condition/restar
 intent is checked against Compose's creator label, required dependencies must
 exist, and `--no-deps` prevents startup. This does not attest dependency startup
 history. Build instructions are never executed or used as source provenance.
+
+An explicitly reviewed Compose 5.5.1 release can set `composeNoDeps` to
+`{"version":"5.5.1","baseline":{}}`. A retained container created with a
+single-service `up --no-deps` has a present, empty dependency label. Before
+approving such a baseline container, obtain a trusted record of the scoped
+creation. Add an entry under `baseline` for that service with its full
+`containerId`, `dependsOnSha256` from `hash(runtimeModel(rendered).services[name].depends_on)`,
+and an `evidence` identifier for that record. The empty label and the Compose
+creator hash alone cannot establish that history. The receipt identifies later
+containers created by this release's scoped operations. The verifier requires
+the empty label for those identities and continues checking the full rendered
+dependency graph, creator metadata and immutable images. Other containers
+retain the ordinary exact dependency label check.
+
 Unsupported critical Compose fields, anonymous image volumes, and unverified
 daemon-default resource settings are refused, not assumed equivalent. This is a
 conservative image-only subset, not a general Compose reconciliation engine.

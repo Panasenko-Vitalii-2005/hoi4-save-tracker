@@ -35,6 +35,100 @@ test('read-only plan validates five ordered files and emits no receipt', (t) => 
   assert.match(p.token, /^[a-f0-9]{64}$/);
   assert.deepEqual(fs.readdirSync(f.manifest.stateDirectory), []);
 });
+
+const DEPENDENCY_LABEL = 'com.docker.compose.depends_on';
+const VERSION_LABEL = 'com.docker.compose.version';
+function scopedComposeFixture(t) {
+  const f = use(t, ['backend', 'frontend']);
+  const dependencies = {
+    backend: { migrate: { condition: 'service_completed_successfully', required: true } },
+    frontend: { backend: { condition: 'service_healthy', required: true } },
+  };
+  for (const [name, dependsOn] of Object.entries(dependencies)) {
+    f.before.services[name].depends_on = dependsOn;
+    f.after.services[name].depends_on = structuredClone(dependsOn);
+    Object.assign(f.containers[name].Config.Labels, {
+      [VERSION_LABEL]: '5.5.1',
+      [DEPENDENCY_LABEL]: name === 'backend' ? '' : 'backend:service_healthy:false',
+      'com.docker.compose.config-hash': hash(f.before.services[name]),
+    });
+  }
+  f.refresh();
+  f.manifest.composeNoDeps = {
+    version: '5.5.1',
+    baseline: {
+      backend: {
+        containerId: f.containers.backend.Id,
+        dependsOnSha256: hash(dependencies.backend),
+        evidence: 'fixture/recorded-backend-scoped-create',
+      },
+    },
+  };
+  let cliVersion = '5.5.1';
+  f.setComposeVersion = (version) => { cliVersion = version; };
+  f.tool = createTool({
+    locks: (_m, operation) => operation(),
+    docker: (m, args, timeout, input) => {
+      if (args.includes('up')) f.containers[args.at(-1)].Config.Labels[DEPENDENCY_LABEL] = '';
+      const result = f.docker(m, args, timeout, input);
+      return args[0] === 'compose' && args[1] === 'version' ? cliVersion : result;
+    },
+    imageEvidence: (m, imageId) => ({
+      apiVersion: '1.56',
+      daemon: { ID: m.docker.daemonId, OSType: 'linux', Architecture: 'amd64', Driver: 'overlay2', DriverStatus: [] },
+      image: { Id: imageId, Os: 'linux', Architecture: 'amd64' },
+    }),
+  });
+  return f;
+}
+
+test('Compose 5.5.1 accepts only the independently approved scoped baseline and receipt-owned recreations', (t) => {
+  const f = scopedComposeFixture(t);
+  const m = f.manifest;
+  const { token, changes } = f.tool.plan(m);
+  assert.deepEqual(changes, ['backend', 'frontend']);
+  assert.deepEqual(fs.readdirSync(m.stateDirectory), []);
+  assert.equal(f.tool.activate(m, token).outcome, 'ACTIVATED');
+  assert.deepEqual(f.tool.plan(m).changes, []);
+  assert.equal(f.tool.rollback(m).outcome, 'ROLLED_BACK');
+  assert.equal(f.tool.rollback(m).outcome, 'NO_OP');
+  assert.deepEqual(f.tool.plan(m).changes, ['backend', 'frontend']);
+  assert.deepEqual(upCalls(f).map((call) => call.at(-1)), ['backend', 'frontend', 'frontend', 'backend']);
+});
+
+for (const [name, change, code] of [
+  ['missing attestation', (f) => { delete f.manifest.composeNoDeps; }, 'BASELINE_RUNTIME_DEPENDENCIES'],
+  ['missing label', (f) => { delete f.containers.backend.Config.Labels[DEPENDENCY_LABEL]; }, 'BASELINE_RUNTIME_DEPENDENCIES'],
+  ['different label', (f) => { f.containers.backend.Config.Labels[DEPENDENCY_LABEL] = 'migrate:service_started:false'; }, 'BASELINE_RUNTIME_DEPENDENCIES'],
+  ['unapproved service', (f) => { f.containers.frontend.Config.Labels[DEPENDENCY_LABEL] = ''; }, 'BASELINE_RUNTIME_DEPENDENCIES'],
+  ['different baseline ID', (f) => { f.manifest.composeNoDeps.baseline.backend.containerId = id('other'); }, 'COMPOSE_SCOPED_DEPENDENCIES_APPROVAL'],
+  ['different dependency graph', (f) => {
+    f.before.services.backend.depends_on.migrate.condition = 'service_started';
+    f.after.services.backend.depends_on.migrate.condition = 'service_started';
+    f.refresh();
+  }, 'COMPOSE_SCOPED_DEPENDENCIES_APPROVAL'],
+  ['different CLI version', (f) => f.setComposeVersion('5.6.0'), 'COMPOSE_SCOPED_DEPENDENCIES_VERSION'],
+  ['different creator version', (f) => { f.containers.backend.Config.Labels[VERSION_LABEL] = '5.6.0'; }, 'COMPOSE_CREATOR_EVIDENCE'],
+]) {
+  test(`scoped dependencies reject ${name}`, (t) => {
+    const f = scopedComposeFixture(t);
+    change(f);
+    assert.throws(() => f.tool.plan(f.manifest), { message: code });
+    assert.equal(upCalls(f).length, 0);
+  });
+}
+
+test('a scoped release container without its recorded identity fails closed', (t) => {
+  const f = scopedComposeFixture(t);
+  const m = f.manifest;
+  assert.equal(f.tool.activate(m, f.tool.plan(m).token).outcome, 'ACTIVATED');
+  const file = path.join(m.stateDirectory, `${m.releaseId}.json`);
+  const receipt = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete receipt.currentRecords.backend;
+  fs.writeFileSync(file, JSON.stringify(receipt));
+  assert.throws(() => f.tool.plan(m), { message: 'BASELINE_RUNTIME_DEPENDENCIES' });
+  assert.equal(upCalls(f).length, 2);
+});
 test('missing/reordered proxy, extra file and unexpected manifest fields are rejected', (t) => {
   for (const mutate of [
     (m) => m.compose.candidateFiles.pop(),

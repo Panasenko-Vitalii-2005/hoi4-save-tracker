@@ -17,6 +17,7 @@ const {
 } = require('./release-runtime.cjs');
 
 const SERVICES = ['backend', 'frontend', 'edge', 'postgres', 'migrate'];
+const SCOPED_COMPOSE_VERSION = '5.5.1';
 const ROLES = ['base', 'privateAlpha', 'releaseBase', 'releaseImages', 'proxy'];
 const ID = /^sha256:[a-f0-9]{64}$/;
 const HEX = /^[a-f0-9]{64}$/;
@@ -233,6 +234,7 @@ function validateManifest(m) {
     ...(Object.hasOwn(m, 'compatibilityProfile') ? ['compatibilityProfile'] : []),
     ...(Object.hasOwn(m, 'runtimeEnvironmentChanges') ? ['runtimeEnvironmentChanges'] : []),
     ...(Object.hasOwn(m, 'imageConfigEquivalence') ? ['imageConfigEquivalence'] : []),
+    ...(Object.hasOwn(m, 'composeNoDeps') ? ['composeNoDeps'] : []),
     'releaseId',
     'sourceRevisions',
     'docker',
@@ -346,6 +348,26 @@ function validateManifest(m) {
   );
   keys(m.baselineContainers, SERVICES);
   for (const c of Object.values(m.baselineContainers)) validateContainerRecord(c);
+  if (Object.hasOwn(m, 'composeNoDeps')) {
+    const policy = m.composeNoDeps;
+    keys(policy, ['version', 'baseline'], 'COMPOSE_SCOPED_DEPENDENCIES_APPROVAL');
+    check(
+      !m.compatibilityProfile && policy.version === SCOPED_COMPOSE_VERSION &&
+        policy.baseline && typeof policy.baseline === 'object' && !Array.isArray(policy.baseline),
+      'COMPOSE_SCOPED_DEPENDENCIES_APPROVAL',
+    );
+    for (const [name, approval] of Object.entries(policy.baseline)) {
+      keys(approval, ['containerId', 'dependsOnSha256', 'evidence'], 'COMPOSE_SCOPED_DEPENDENCIES_APPROVAL');
+      check(
+        m.services.includes(name) && HEX.test(approval.containerId) &&
+          approval.containerId === m.baselineContainers[name].id &&
+          typeof approval.dependsOnSha256 === 'string' && HEX.test(approval.dependsOnSha256) &&
+          typeof approval.evidence === 'string' &&
+          /^[a-zA-Z0-9][a-zA-Z0-9./:_-]{2,127}$/.test(approval.evidence),
+        'COMPOSE_SCOPED_DEPENDENCIES_APPROVAL',
+      );
+    }
+  }
   const hasFeedGuard = Object.hasOwn(m.infrastructure ?? {}, 'feedGuard');
   keys(m.infrastructure, [
     'networks',
@@ -1053,6 +1075,23 @@ function readReceipt(m) {
   );
   return receipt;
 }
+function expectsScopedDependencyLabel(m, name, service, container, receipt) {
+  if (!m.composeNoDeps) return false;
+  if (container.Id === m.baselineContainers[name].id) {
+    const approval = m.composeNoDeps.baseline[name];
+    if (!approval) return false;
+    // Compose's creator hash omits depends_on. Bind the reviewed graph separately.
+    check(
+      Object.keys(service.depends_on || {}).length > 0 &&
+        hash(service.depends_on) === approval.dependsOnSha256,
+      'COMPOSE_SCOPED_DEPENDENCIES_APPROVAL',
+    );
+    return true;
+  }
+  return receipt?.touched.includes(name) && receipt.currentIds[name] === container.Id &&
+    receipt.currentRecords?.[name] &&
+    hash(receipt.currentRecords[name]) === hash(containerRecord(container));
+}
 function saveReceipt(m, receipt) {
   const file = receiptPath(m);
   writePrivateJson(file, receipt);
@@ -1175,7 +1214,7 @@ function createTool(options = {}) {
       );
   }
   const json = (m, args) => JSON.parse(docker(m, args));
-  function collect(m) {
+  function collect(m, receipt) {
     validateFiles(m);
     const recovery = m.compatibilityProfile === compat.RECOVERY ? (options.composeAttestation || compat.attestRecovery)(m.docker) : null;
     if (recovery) check(recovery.profileId === compat.RECOVERY && recovery.plugin?.path === compat.profile(compat.RECOVERY).composePath &&
@@ -1266,6 +1305,9 @@ function createTool(options = {}) {
     // Reconcile the independently captured runtime with effective image/Compose
     // properties BEFORE recreation, including rollback/no-op eligibility.
     const effectiveBefore = runtimeModel(before);
+    const rawVersion = docker(m, ['compose', 'version', '--short']);
+    if (m.composeNoDeps)
+      check(rawVersion === m.composeNoDeps.version, 'COMPOSE_SCOPED_DEPENDENCIES_VERSION');
     for (const name of m.services) {
       const c = containers[name];
       check(inspectedImages[c.Image], 'RUNTIME_IMAGE_DRIFT');
@@ -1275,7 +1317,11 @@ function createTool(options = {}) {
         c,
         inspectedImages[c.Image],
         effectiveBefore,
-        { check, equal },
+        {
+          check,
+          equal,
+          scopedDependencies: expectsScopedDependencyLabel(m, name, effectiveBefore.services[name], c, receipt),
+        },
       );
     }
     if (recovery) { try { compat.composeMetadata(json(m, ['compose', 'docker-cli-plugin-metadata']), recovery.docker, compat.profile(compat.RECOVERY)); }
@@ -1286,7 +1332,6 @@ function createTool(options = {}) {
     // Re-hash Compose's escaped, resolved round-trip data without rereading env
     // files. Compose consumes its own doubled-dollar escaping exactly once.
     // This is config inspection only; every `up` still uses exactly five files.
-    const rawVersion = docker(m, ['compose', 'version', '--short']);
     if (recovery) check(rawVersion === compat.profile(compat.RECOVERY).cliVersion, 'COMPOSE_CREATOR_EVIDENCE');
     const version = recovery ? rawVersion : rawVersion.replace(/^v/, '').replace(/-desktop\.\d+$/, '');
     const creatorVersion = recovery ? compat.profile(compat.RECOVERY).creatorVersion : version;
@@ -1506,8 +1551,10 @@ function createTool(options = {}) {
   function plan(m) {
     validateManifest(m);
     requireSettled(m);
-    const snapshot = collect(m);
     const receipt = readReceipt(m);
+    const snapshot = collect(m, receipt);
+    requireSettled(m);
+    equal(readReceipt(m), receipt, 'RECEIPT_CHANGED_DURING_PLAN');
     check(
       !receipt || ['active', 'rolled-back'].includes(receipt.status),
       'INCOMPLETE_RELEASE_USE_ROLLBACK',
@@ -1585,6 +1632,12 @@ function createTool(options = {}) {
           m.baselineContainers[name].configurationSha256,
       'ATTEMPT_CONTAINER_UNSAFE',
     );
+    if (m.composeNoDeps && c.Id !== receipt.currentIds[name])
+      check(
+        c.Config.Labels['com.docker.compose.version'] === m.composeNoDeps.version &&
+          c.Config.Labels['com.docker.compose.depends_on'] === '',
+        'ATTEMPT_CONTAINER_UNSAFE',
+      );
     receipt.currentIds[name] = c.Id;
     receipt.currentRecords[name] = containerRecord(c);
     saveReceipt(m, receipt);
@@ -1596,13 +1649,13 @@ function createTool(options = {}) {
         receipt.touched.every((s) => m.services.includes(s)),
       'ROLLBACK_RECEIPT_REQUIRED',
     );
-    verifyState(m, collect(m), receipt, true);
+    verifyState(m, collect(m, receipt), receipt, true);
     receipt.status = 'rolling-back';
     saveReceipt(m, receipt);
     for (const name of [...receipt.touched].reverse()) {
       up(m, m.compose.baselineFiles, name, receipt.compatibilityBinding);
       recordAttempt(m, receipt, name);
-      const snapshot = collect(m);
+      const snapshot = collect(m, receipt);
       verifyState(m, snapshot, receipt, true);
       check(
         snapshot.containers[name].Image === m.images[name].previousImageId &&
@@ -1663,7 +1716,7 @@ function createTool(options = {}) {
       saveReceipt(m, receipt);
       // Repeat every input/runtime check after writing recovery metadata, before up.
       try {
-        verifyState(m, collect(m), receipt);
+        verifyState(m, collect(m, receipt), receipt);
         for (const name of ['backend', 'frontend'].filter((s) =>
           p.changes.includes(s),
         )) {
@@ -1679,7 +1732,7 @@ function createTool(options = {}) {
           } finally {
             if (!uncertain) recordAttempt(m, receipt, name);
           }
-          const snapshot = collect(m);
+          const snapshot = collect(m, receipt);
           verifyState(m, snapshot, receipt, true);
           check(
             snapshot.containers[name].Image === m.images[name].imageId &&
@@ -1727,7 +1780,7 @@ function createTool(options = {}) {
       const receipt = readReceipt(m);
       check(receipt, 'ROLLBACK_RECEIPT_REQUIRED');
       if (receipt.status === 'rolled-back') {
-        verifyState(m, collect(m), receipt, true);
+        verifyState(m, collect(m, receipt), receipt, true);
         return { outcome: 'NO_OP', releaseId: m.releaseId, services: [] };
       }
       try {
