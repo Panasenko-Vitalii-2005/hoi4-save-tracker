@@ -39,16 +39,21 @@ export interface ChangeHighlightsResult {
 const finite = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 
-/** Derives presentation candidates from the completed Compare DTO; never repairs
- * missing or contradictory deltas by running an independent comparison. */
-export function buildChangeHighlights(data: AnalysisComparisonDto): ChangeHighlightsResult {
-  const result: ChangeHighlightsResult = {
-    state: "unavailable", candidates: [], highlights: [], comparableCount: 0, excludedCount: 0,
-  };
-  if (data.context.sameAnalysis || data.baseHash === data.targetHash) {
-    result.state = "same_analysis";
-    return result;
-  }
+type CountryHighlightMetric = Exclude<HighlightMetric, "aircraft">;
+type HighlightCountryDiff = {
+  tag: string;
+  diff: (metric: CountryHighlightMetric) => NumericDiff | undefined;
+};
+type SelectedHighlightsResult = ChangeHighlightsResult & {
+  state: Exclude<ChangeHighlightsResult["state"], "same_analysis">;
+};
+
+/** Shared selection for already-established, directional snapshot differences. */
+export function selectChangeHighlights(
+  aircraft: NumericDiff | undefined,
+  countries: readonly HighlightCountryDiff[],
+): SelectedHighlightsResult {
+  const result = { candidates: [] as ChangeHighlight[], comparableCount: 0, excludedCount: 0 };
   const add = (metric: HighlightMetric, scale: number, countryTag: string | null, diff: NumericDiff | undefined) => {
     if (!diff || !finite(diff.before) || !finite(diff.after) || !finite(diff.delta) ||
       diff.before < 0 || diff.after < 0 || diff.delta !== diff.after - diff.before) {
@@ -73,12 +78,8 @@ export function buildChangeHighlights(data: AnalysisComparisonDto): ChangeHighli
     });
   };
   for (const { id, scale } of HIGHLIGHT_METRICS) {
-    if (id === "aircraft") add(id, scale, null, data.summary.aircraft);
-    else for (const country of data.countries) {
-      // Presence is authoritative, even if a malformed row contains zeroes.
-      if (country.status !== "unchanged") { result.excludedCount++; continue; }
-      add(id, scale, country.tag, country[id]);
-    }
+    if (id === "aircraft") add(id, scale, null, aircraft);
+    else for (const country of countries) add(id, scale, country.tag, country.diff(id));
   }
   const metricOrder = (metric: HighlightMetric) => HIGHLIGHT_METRICS.findIndex(({ id }) => id === metric);
   result.candidates.sort((a, b) => b.ranking.score - a.ranking.score ||
@@ -87,11 +88,30 @@ export function buildChangeHighlights(data: AnalysisComparisonDto): ChangeHighli
     Math.abs(b.delta) - Math.abs(a.delta) ||
     ((a.countryTag ?? "") < (b.countryTag ?? "") ? -1 : (a.countryTag ?? "") > (b.countryTag ?? "") ? 1 : 0));
   const selected = new Set<HighlightMetric>();
-  result.highlights = result.candidates.filter(({ metric }) => {
+  const highlights = result.candidates.filter(({ metric }) => {
     if (selected.has(metric)) return false;
     selected.add(metric);
     return true;
   }).slice(0, HIGHLIGHT_LIMIT);
-  result.state = result.highlights.length ? "ready" : result.comparableCount ? "no_changes" : "unavailable";
-  return result;
+  return {
+    state: highlights.length ? "ready" : result.comparableCount ? "no_changes" : "unavailable",
+    highlights,
+    ...result,
+  };
+}
+
+/** Derives presentation candidates from the completed Compare DTO; never repairs
+ * missing or contradictory deltas by running an independent comparison. */
+export function buildChangeHighlights(data: AnalysisComparisonDto): ChangeHighlightsResult {
+  if (data.context.sameAnalysis || data.baseHash === data.targetHash) {
+    return { state: "same_analysis", candidates: [], highlights: [], comparableCount: 0, excludedCount: 0 };
+  }
+  return selectChangeHighlights(
+    data.summary.aircraft,
+    data.countries.map((country) => ({
+      tag: country.tag,
+      // Presence is authoritative, even if a malformed row contains zeroes.
+      diff: (metric) => country.status === "unchanged" ? country[metric] : undefined,
+    })),
+  );
 }

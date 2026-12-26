@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
+import type { KeyboardEvent } from "react";
 import type { CampaignSnapshotNavigation, CampaignTrend } from "@/types/campaign-trends";
 import type {
   CampaignIntelligenceDto,
@@ -29,6 +30,7 @@ import {
   signedDelta,
   metricIdentity,
 } from "@/lib/intelligence-presentation";
+import { CampaignTimeline } from "./CampaignTimeline";
 
 type NavigateToAnalyzer = (destination: CampaignSnapshotNavigation) => void;
 
@@ -509,17 +511,104 @@ export function IntelligenceCoverage({
   );
 }
 
-export function CampaignIntelligence({
-  campaign,
-  countryTag,
-  onNavigateToAnalyzer,
-}: {
+type CampaignIntelligenceProps = {
   campaign: CampaignTrend;
   countryTag: string;
   onNavigateToAnalyzer?: NavigateToAnalyzer;
-}) {
+};
+
+const intelligenceViews = ["insights", "timeline"] as const;
+type IntelligenceView = (typeof intelligenceViews)[number];
+
+export function CampaignIntelligence(props: CampaignIntelligenceProps) {
+  const { campaign, countryTag, onNavigateToAnalyzer } = props;
   const { t } = useAppTranslation();
   const id = useId();
+  const [view, setView] = useState<IntelligenceView>("insights");
+  const tabId = (name: IntelligenceView) => `${id}-tab-${name}`;
+  const panelId = (name: IntelligenceView) => `${id}-panel-${name}`;
+  const handleTabKey = (event: KeyboardEvent<HTMLButtonElement>, name: IntelligenceView) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    let next: IntelligenceView;
+    switch (event.key) {
+      case "Home": next = "insights"; break;
+      case "End": next = "timeline"; break;
+      case "ArrowLeft":
+      case "ArrowRight": next = name === "insights" ? "timeline" : "insights"; break;
+      default: return;
+    }
+    event.preventDefault();
+    event.currentTarget.ownerDocument.getElementById(tabId(next))?.focus();
+  };
+
+  return (
+    <section className="panel campaign-intelligence" aria-labelledby={`${id}-title`}>
+      <div className="campaign-section-heading">
+        <div>
+          <h2 id={`${id}-title`}>{t("intelligence.title")}</h2>
+          <p>
+            {view === "insights" && (
+              <>{countryTag ? countryFullName(countryTag) : t("common.selectCountry")} · </>
+            )}
+            {t("intelligence.snapshotCount", { count: campaign.snapshots.length })}
+          </p>
+        </div>
+      </div>
+      <div className="tab-bar intelligence-tabs" role="tablist" aria-label={t("intelligence.viewsLabel")}>
+        {intelligenceViews.map((name) => (
+          <button
+            key={name}
+            id={tabId(name)}
+            type="button"
+            className={`tab-btn${view === name ? " active" : ""}`}
+            role="tab"
+            aria-selected={view === name}
+            aria-controls={panelId(name)}
+            tabIndex={view === name ? 0 : -1}
+            onFocus={() => setView(name)}
+            onClick={(event) => {
+              event.currentTarget.focus();
+              setView(name);
+            }}
+            onKeyDown={(event) => handleTabKey(event, name)}
+          >
+            {t(`intelligence.views.${name}`)}
+          </button>
+        ))}
+      </div>
+      <div
+        className="intelligence-view"
+        id={panelId("insights")}
+        role="tabpanel"
+        aria-labelledby={tabId("insights")}
+        tabIndex={0}
+        hidden={view !== "insights"}
+      >
+        <CampaignInsights {...props} visible={view === "insights"} />
+      </div>
+      <div
+        className="intelligence-view"
+        id={panelId("timeline")}
+        role="tabpanel"
+        aria-labelledby={tabId("timeline")}
+        tabIndex={0}
+        hidden={view !== "timeline"}
+      >
+        {view === "timeline" && (
+          <CampaignTimeline campaign={campaign} onNavigateToAnalyzer={onNavigateToAnalyzer} />
+        )}
+      </div>
+    </section>
+  );
+}
+
+function CampaignInsights({
+  campaign,
+  countryTag,
+  onNavigateToAnalyzer,
+  visible,
+}: CampaignIntelligenceProps & { visible: boolean }) {
+  const { t } = useAppTranslation();
   const defaults = useMemo(
     () => defaultIntelligenceWindow(campaign),
     [campaign],
@@ -569,14 +658,14 @@ export function CampaignIntelligence({
   useEffect(() => {
     // Runs after the cards commit. Unknown/unsupported catalog messages and an
     // empty coverage-only section are not displayed insights for activation.
-    if (!data?.window.temporalEligible || !data.insights.some(supportedInsight))
+    if (!visible || !data?.window.temporalEligible || !data.insights.some(supportedInsight))
       return;
     void trackCampaignReview(
       "intelligence",
       data.window.baseHash,
       data.window.targetHash,
     );
-  }, [data]);
+  }, [data, visible]);
 
   useEffect(() => {
     if (!ready) return;
@@ -631,24 +720,7 @@ export function CampaignIntelligence({
     (summary) => summary.startValue === null || summary.endValue === null,
   );
   return (
-    <section
-      className="panel campaign-intelligence"
-      aria-labelledby={`${id}-title`}
-    >
-      <div className="campaign-section-heading">
-        <div>
-          <h2 id={`${id}-title`}>{t("intelligence.title")}</h2>
-          <p>
-            {countryTag
-              ? countryFullName(countryTag)
-              : t("common.selectCountry")}{" "}
-            ·{" "}
-            {t("intelligence.snapshotCount", {
-              count: campaign.snapshots.length,
-            })}
-          </p>
-        </div>
-      </div>
+    <>
       <p className="intelligence-note">{t("intelligence.disclaimer")}</p>
       <div className="intelligence-window">
         {(["baseHash", "targetHash"] as const).map((endpoint) => (
@@ -756,6 +828,6 @@ export function CampaignIntelligence({
           </>
         )
       )}
-    </section>
+    </>
   );
 }

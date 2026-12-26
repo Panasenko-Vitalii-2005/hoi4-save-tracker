@@ -105,6 +105,11 @@ describe("Campaign Intelligence frontend", () => {
   const button = (label: string, within: ParentNode = container) =>
     [...within.querySelectorAll("button")].find((node) => node.textContent?.trim() === label)!;
 
+  const viewTab = (view: "insights" | "timeline") => button(i18n.t(`intelligence.views.${view}`));
+  const viewPanel = (view: "insights" | "timeline") =>
+    document.getElementById(viewTab(view).getAttribute("aria-controls")!)!;
+  const openTimeline = () => click(viewTab("timeline"));
+
   const savedSnapshots = (snapshots = campaign.snapshots) => Response.json({
     items: snapshots.map((snapshot) => ({
       ...snapshot, hasPersistedResult: true, pinned: false, fileSizeBytes: 1024,
@@ -284,6 +289,159 @@ describe("Campaign Intelligence frontend", () => {
     expect(container.querySelector(".analysis-comparison-results")?.textContent).toContain("2.hoi4");
   });
 
+  test("Timeline opens Compare with exactly the selected interval boundary hashes", async () => {
+    campaign.snapshots = campaign.snapshots.toReversed();
+    await renderDashboard();
+    await openTimeline();
+    const intervals = viewPanel("timeline").querySelectorAll(".intelligence-timeline-interval");
+    const compareAction = button(enIntelligence.openComparison, intervals[1]);
+    expect(document.getElementById(compareAction.getAttribute("aria-describedby")!)?.textContent)
+      .toBe("15 June 1941 to 1 January 1942");
+
+    await click(compareAction);
+
+    expect(button("Save Analyzer").getAttribute("aria-current")).toBe("page");
+    expect(container.querySelector<HTMLSelectElement>("#compare-base")?.value).toBe(hash("b"));
+    expect(container.querySelector<HTMLSelectElement>("#compare-target")?.value).toBe(hash("c"));
+    expect(fetchMock.mock.calls.some(([path]) => String(path).startsWith("/api/analyze/compare?"))).toBe(false);
+  });
+
+  test.each([
+    ["en", ["1 January 1941", "15 June 1941", "1 January 1942"], "World total", "Industry"],
+    ["ru", ["1 января 1941", "15 июня 1941", "1 января 1942"], "Мировой итог", "Промышленность"],
+  ] as const)("renders chronological country and world changes in %s", async (language, dates, world, industry) => {
+    await i18n.changeLanguage(language);
+    const [first, middle, last] = campaign.snapshots;
+    middle.metrics.aircraft = 101;
+    middle.countries = middle.countries.map((country) => country.tag === "GER"
+      ? { ...country, metrics: { ...country.metrics, militaryFactories: 25 } }
+      : country);
+    campaign.snapshots = [last, first, middle];
+    await render("USA");
+    await openTimeline();
+
+    const panel = viewPanel("timeline");
+    const days = [...panel.querySelectorAll(".intelligence-timeline-day")];
+    expect(days.map((day) => day.querySelector("h3")?.textContent)).toEqual(dates);
+    expect(days.map((day) => day.querySelector("ul li")?.textContent)).toEqual([
+      "0.hoi4 aaaaaaaa", "1.hoi4 bbbbbbbb", "2.hoi4 cccccccc",
+    ]);
+    const intervals = panel.querySelectorAll(".intelligence-timeline-interval");
+    expect(intervals).toHaveLength(2);
+    const [countryChange, worldChange] = intervals[0].querySelectorAll(".intelligence-timeline-change");
+    expect(countryChange.textContent).toContain("Germany (GER)");
+    expect(countryChange.textContent).toContain(industry);
+    expect([...countryChange.querySelectorAll("dd")].map((value) => value.textContent))
+      .toEqual(["10", "25", "+15"]);
+    expect(worldChange.textContent).toContain(world);
+    expect([...worldChange.querySelectorAll("dd")].map((value) => value.textContent))
+      .toEqual(["1", "101", "+100"]);
+    expect(intervals[1].textContent).toContain("−15");
+    expect(panel.textContent).toContain(i18n.t("intelligence.timeline.before"));
+    expect(panel.textContent).not.toMatch(/intelligence\.timeline\.|changeHighlights\./);
+  });
+
+  test("identifies same-date snapshots and disables chronological changes and Compare on both ambiguous intervals", async () => {
+    const middle = campaign.snapshots[1];
+    campaign.snapshots.push({ ...middle, hash: hash("d"), fileName: "same-day.hoi4", gameDate: "1941.06.15" });
+    await renderDashboard();
+    await openTimeline();
+
+    const panel = viewPanel("timeline");
+    const sharedDay = panel.querySelectorAll(".intelligence-timeline-day")[1];
+    expect(sharedDay.textContent).toContain("same-day.hoi4");
+    expect(sharedDay.textContent).toContain("1.hoi4");
+    expect(sharedDay.textContent).toContain(enIntelligence.timeline.sameDay);
+    const intervals = [...panel.querySelectorAll(".intelligence-timeline-interval")];
+    expect(intervals).toHaveLength(2);
+    for (const interval of intervals) {
+      expect(interval.textContent).toContain(enIntelligence.timeline.intervals.ambiguous_date);
+      expect(interval.querySelector("button, .intelligence-timeline-change")).toBeNull();
+    }
+  });
+
+  test("distinguishes unavailable observations, partial coverage and unchanged metrics", async () => {
+    const [first, middle, last] = campaign.snapshots;
+    first.metrics.aircraft = null;
+    middle.metrics.aircraft = 0;
+    last.metrics.aircraft = 0;
+    first.countries = [];
+    await render();
+    await openTimeline();
+
+    const panel = viewPanel("timeline");
+    const [unavailable, unchanged] = panel.querySelectorAll(".intelligence-timeline-interval");
+    expect(unavailable.textContent).toContain(enIntelligence.timeline.intervals.unavailable);
+    expect(unchanged.textContent).toContain(enIntelligence.timeline.intervals.no_changes);
+    expect(panel.querySelector(".intelligence-timeline-change")).toBeNull();
+
+    await click(viewTab("insights"));
+    campaign = { ...campaign, snapshots: [first, middle, { ...last, metrics: { ...last.metrics, aircraft: null } }] };
+    await render();
+    await openTimeline();
+    const partial = viewPanel("timeline").querySelectorAll(".intelligence-timeline-interval")[1];
+    expect(partial.textContent).toContain(enIntelligence.timeline.intervals.no_changes);
+    expect(partial.textContent).toContain(enIntelligence.timeline.partial);
+    expect(partial.querySelector("dd")).toBeNull();
+  });
+
+  test.each([
+    ["empty", enIntelligence.timeline.empty, 0],
+    ["single", enIntelligence.timeline.states.insufficient_snapshots, 1],
+    ["unknown", enIntelligence.timeline.states.unknown_campaign, 0],
+    ["version conflict", enIntelligence.timeline.states.game_version_mismatch, 3],
+  ] as const)("explains the %s timeline state", async (scenario, message, dayCount) => {
+    switch (scenario) {
+      case "empty": campaign.snapshots = []; break;
+      case "single": campaign.snapshots = campaign.snapshots.slice(0, 1); break;
+      case "unknown":
+        campaign.relationship = "unknown";
+        campaign.campaignId = null;
+        break;
+      case "version conflict": campaign.snapshots[1].gameVersion = "1.20.0"; break;
+    }
+    await render();
+    await openTimeline();
+    const panel = viewPanel("timeline");
+    expect(panel.querySelector('[role="status"]')?.textContent).toBe(message);
+    expect(panel.querySelectorAll(".intelligence-timeline-day")).toHaveLength(dayCount);
+    expect(panel.querySelector(".intelligence-timeline-interval")).toBeNull();
+  });
+
+  test("provides keyboard tab navigation and preserves the selected Insights window", async () => {
+    await render();
+    const insights = viewTab("insights");
+    const timeline = viewTab("timeline");
+    const from = container.querySelector<HTMLSelectElement>(".intelligence-window select")!;
+    await change(from, hash("b"));
+    const requestCount = requests().length;
+    const press = (tab: HTMLButtonElement, key: string) => act(async () => {
+      tab.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+
+    await act(async () => insights.focus());
+    expect(insights.closest('[role="tablist"]')?.getAttribute("aria-label")).toBe(enIntelligence.viewsLabel);
+    expect(insights.tabIndex).toBe(0);
+    expect(timeline.tabIndex).toBe(-1);
+    await press(insights, "ArrowRight");
+    expect(document.activeElement).toBe(timeline);
+    expect(timeline.getAttribute("aria-selected")).toBe("true");
+    expect(viewPanel("timeline").getAttribute("aria-labelledby")).toBe(timeline.id);
+    expect(viewPanel("timeline").hidden).toBe(false);
+    expect(viewPanel("timeline").tabIndex).toBe(0);
+    expect(viewPanel("insights").hidden).toBe(true);
+
+    await press(timeline, "Home");
+    expect(document.activeElement).toBe(insights);
+    expect(from.value).toBe(hash("b"));
+    expect(viewPanel("timeline").hidden).toBe(true);
+    await press(insights, "End");
+    expect(document.activeElement).toBe(timeline);
+    await press(timeline, "ArrowLeft");
+    expect(document.activeElement).toBe(insights);
+    expect(requests()).toHaveLength(requestCount);
+  });
+
   test("reports a comparison endpoint deleted since the Trends list was loaded", async () => {
     await renderDashboard((path) => {
       if (path === "/api/analyze/recent") return savedSnapshots(campaign.snapshots.slice(0, 2));
@@ -440,7 +598,7 @@ describe("Campaign Intelligence frontend", () => {
     await render();
     expect(text()).not.toContain("private path");
     failed = false;
-    await click(container.querySelector("button")!);
+    await click(button(i18n.t("common.retry")));
     expect(container.querySelectorAll(".intelligence-card")).toHaveLength(6);
   });
   test("late response from superseded window cannot replace current country", async () => {
@@ -553,7 +711,7 @@ describe("Campaign Intelligence frontend", () => {
   test("missing evidence and explicit zero stay different", async () => {
     data.evidence[0].rawValues = [null, 0, 5.57792];
     await render();
-    await click(container.querySelector("button")!);
+    await click(button(enIntelligence.showEvidence));
     await click(container.querySelector(".intelligence-evidence button")!);
     expect(text()).toContain("— → 0 → 5.57792");
   });
