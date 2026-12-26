@@ -11,6 +11,8 @@ const {
   ReleaseError,
   sanitizedEnvironment,
   hash,
+  containerRecord,
+  fencePath,
   feedGuardRecord,
 } = require('./verify-release-plan.cjs');
 const upCalls = (f) => f.calls.filter((c) => c.includes('up'));
@@ -69,9 +71,26 @@ function scopedComposeFixture(t) {
   f.tool = createTool({
     locks: (_m, operation) => operation(),
     docker: (m, args, timeout, input) => {
-      if (args.includes('up')) f.containers[args.at(-1)].Config.Labels[DEPENDENCY_LABEL] = '';
-      const result = f.docker(m, args, timeout, input);
-      return args[0] === 'compose' && args[1] === 'version' ? cliVersion : result;
+      if (args[0] === 'ps' && args.includes('label=com.docker.compose.service=backend') &&
+          f.faults.failBackendAttemptRead) {
+        f.faults.failBackendAttemptRead = false;
+        throw new ReleaseError('DOCKER_COMMAND_FAILED');
+      }
+      if (args.includes('up')) {
+        if (f.faults.uncertainFrontend && args.at(-1) === 'frontend')
+          throw new ReleaseError('DOCKER_OPERATION_INDETERMINATE');
+        f.containers[args.at(-1)].Config.Labels[DEPENDENCY_LABEL] = '';
+      }
+      try {
+        const result = f.docker(m, args, timeout, input);
+        if (args.includes('up') && args.at(-1) === 'backend' && f.faults.unexpectedBackendAnnotations)
+          f.containers.backend.HostConfig.Annotations = {opaque: 'fixture-private-value'};
+        return args[0] === 'compose' && args[1] === 'version' ? cliVersion : result;
+      } catch (error) {
+        if (args.includes('up') && !(error instanceof ReleaseError))
+          throw new ReleaseError('DOCKER_COMMAND_FAILED');
+        throw error;
+      }
     },
     imageEvidence: (m, imageId) => ({
       apiVersion: '1.56',
@@ -128,6 +147,110 @@ test('a scoped release container without its recorded identity fails closed', (t
   fs.writeFileSync(file, JSON.stringify(receipt));
   assert.throws(() => f.tool.plan(m), { message: 'BASELINE_RUNTIME_DEPENDENCIES' });
   assert.equal(upCalls(f).length, 2);
+});
+
+test('failed attempted-container fingerprint identifies fields and keeps configuration values out of the receipt', (t) => {
+  const f = scopedComposeFixture(t), m = f.manifest;
+  f.faults.unexpectedBackendAnnotations = true;
+  assert.throws(() => f.tool.activate(m, f.tool.plan(m).token), {
+    message: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED',
+  });
+  const raw = fs.readFileSync(path.join(m.stateDirectory, `${m.releaseId}.json`), 'utf8');
+  const receipt = JSON.parse(raw);
+  assert.equal(receipt.activationFailure, 'ATTEMPT_RUNTIME_FINGERPRINT_DRIFT');
+  assert.equal(receipt.rollbackFailure, 'BASELINE_RUNTIME_DEPENDENCIES');
+  assert.deepEqual(receipt.runtimeFingerprintFailure.fields, ['host.Annotations']);
+  assert.equal(receipt.currentIds.backend, m.baselineContainers.backend.id);
+  assert.equal(receipt.currentRecords.backend, undefined);
+  assert.ok(!raw.includes('fixture-private-value'));
+});
+
+function mixedRecoveryFixture(t) {
+  const f = scopedComposeFixture(t);
+  const m = f.manifest;
+  f.faults.failBackendAttemptRead = true;
+  assert.throws(() => f.tool.activate(m, f.tool.plan(m).token), {
+    message: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED',
+  });
+  assert.deepEqual(upCalls(f).map(call => call.at(-1)), ['backend']);
+  const receiptFile = path.join(m.stateDirectory, `${m.releaseId}.json`);
+  const originalReceipt = fs.readFileSync(receiptFile);
+  const originalFence = fs.readFileSync(fencePath(m));
+  const incident = {
+    schemaVersion: 1, manifestSha256: hash(m), receiptSha256: hash(originalReceipt),
+    fenceSha256: hash(originalFence), backend: containerRecord(f.containers.backend),
+    settledEvidence: 'isolated/observed-settled-command',
+  };
+  const preserved = () => {
+    assert.deepEqual(fs.readFileSync(receiptFile), originalReceipt);
+    assert.deepEqual(fs.readFileSync(fencePath(m)), originalFence);
+    assert.throws(() => f.tool.plan(m), {message:'INDETERMINATE_OPERATION_RECONCILIATION_REQUIRED'});
+  };
+  const recoveryJournal = () => JSON.parse(fs.readFileSync(path.join(m.stateDirectory, `${m.releaseId}.recovery.json`)));
+  return {...f, incident, preserved, recoveryJournal};
+}
+
+test('mixed recovery recreates only frontend and preserves the incident artifacts', (t) => {
+  const f = mixedRecoveryFixture(t), m = f.manifest;
+  const backend = f.containers.backend.Id;
+  const p = f.tool.planRecovery(m, f.incident);
+  assert.deepEqual(p.changes, ['frontend']);
+  assert.equal(fs.readdirSync(m.stateDirectory).length, 1);
+  assert.equal(f.tool.recover(m, f.incident, p.token).outcome, 'RECOVERED');
+  assert.equal(f.containers.backend.Id, backend);
+  assert.equal(f.containers.frontend.Image, m.images.frontend.imageId);
+  assert.deepEqual(upCalls(f).map(c => c.at(-1)), ['backend','frontend']);
+  assert.equal(f.recoveryJournal().status, 'active');
+  assert.throws(() => f.tool.recover(m, f.incident, p.token), {message:'RECOVERY_JOURNAL_ALREADY_EXISTS'});
+  f.preserved();
+});
+
+test('attributable frontend failure rolls back frontend then the already adopted backend', (t) => {
+  const f = mixedRecoveryFixture(t), m = f.manifest;
+  f.faults.failedActivations = 1;
+  f.faults.exitedFailure = true;
+  const result = f.tool.recover(m, f.incident, f.tool.planRecovery(m, f.incident).token);
+  assert.equal(result.outcome, 'RECOVERY_ROLLED_BACK');
+  assert.equal(result.activationFailed, true);
+  assert.deepEqual(result.services, ['frontend','backend']);
+  for (const name of m.services)
+    assert.equal(f.containers[name].Image, m.images[name].previousImageId);
+  assert.deepEqual(upCalls(f).map(c => c.at(-1)), ['backend','frontend','frontend','backend']);
+  assert.equal(f.recoveryJournal().status, 'rolled-back');
+  f.preserved();
+});
+
+test('uncertain frontend submission stops recovery without rolling back either service', (t) => {
+  const f = mixedRecoveryFixture(t), m = f.manifest;
+  f.faults.uncertainFrontend = true;
+  assert.throws(() => f.tool.recover(m, f.incident, f.tool.planRecovery(m, f.incident).token),
+    {message:'RECOVERY_OPERATION_INDETERMINATE'});
+  assert.deepEqual(upCalls(f).map(c => c.at(-1)), ['backend']);
+  assert.equal(f.recoveryJournal().status, 'indeterminate');
+  f.preserved();
+});
+
+for (const [label, check] of [
+  ['changed fence fingerprint', f => {
+    f.incident.fenceSha256 = id('foreign fence');
+    assert.throws(() => f.tool.planRecovery(f.manifest, f.incident), {message:'RECOVERY_ORIGINAL_JOURNAL_DRIFT'});
+  }],
+  ['unapproved token', f => {
+    assert.throws(() => f.tool.recover(f.manifest, f.incident, id('unapproved token')), {message:'RECOVERY_APPROVAL_MISMATCH'});
+  }],
+  ['raw runtime drift', f => {
+    f.containers.backend.HostConfig.Annotations = {unknown:'unexpected'};
+    assert.throws(() => f.tool.planRecovery(f.manifest, f.incident));
+  }],
+  ['protected container restart', f => {
+    f.containers.postgres.State.StartedAt = 'unexpected restart';
+    assert.throws(() => f.tool.planRecovery(f.manifest, f.incident), {message:'PROTECTED_CONTAINER_DRIFT'});
+  }],
+]) test(`mixed recovery rejects ${label} before recreating a service`, (t) => {
+  const f = mixedRecoveryFixture(t);
+  check(f);
+  assert.deepEqual(upCalls(f).map(c=>c.at(-1)), ['backend']);
+  f.preserved();
 });
 test('missing/reordered proxy, extra file and unexpected manifest fields are rejected', (t) => {
   for (const mutate of [

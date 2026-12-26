@@ -47,6 +47,10 @@ class ReleaseError extends Error {
     this.code = code;
   }
 }
+function failureCode(error) {
+  return error instanceof ReleaseError && /^[A-Z0-9_]+$/.test(error.code)
+    ? error.code : 'VALIDATION_OR_IO_FAILED';
+}
 function check(value, code) {
   if (!value) throw new ReleaseError(code);
 }
@@ -589,9 +593,9 @@ function verifyImageDefaults(m, name, originals, service) {
   equal(candidate, previous, 'IMAGE_DEFAULT_CONFIG_CHANGE');
 }
 // Only baseline comparison is projected. Receipts keep containerRecord's raw hash.
-function baselineRuntimeFingerprint(m, name, container) {
+function baselineRuntimeContainer(m, name, container) {
   const approval = m.runtimeEnvironmentChanges?.[name];
-  if (!approval) return containerFingerprint(container);
+  if (!approval) return container;
   const candidate = container.Image === approval.imageId;
   check(candidate || container.Image === approval.previousImageId, 'RUNTIME_IMAGE_DRIFT');
   const copy = structuredClone(container);
@@ -602,7 +606,28 @@ function baselineRuntimeFingerprint(m, name, container) {
     if (candidate) setEnvironmentState(env, change.key, change.before);
   }
   copy.Config.Env = Object.entries(env).map(([key, value]) => `${key}=${value}`);
-  return containerFingerprint(copy);
+  return copy;
+}
+function baselineRuntimeFingerprint(m, name, container) {
+  return containerFingerprint(baselineRuntimeContainer(m, name, container));
+}
+function runtimeFieldHashes(m, name, container) {
+  const input = containerFingerprintInput(baselineRuntimeContainer(m, name, container));
+  const fields = Object.entries(input).flatMap(([section, value]) =>
+    section === 'mounts'
+      ? [[section, hash(value)]]
+      : Object.entries(value).map(([key, field]) =>
+        [`${section}.${key}`, hash({defined: field !== undefined, value: field})]),
+  );
+  return Object.fromEntries(fields);
+}
+function changedRuntimeFields(previous, current) {
+  return [...new Set([...Object.keys(previous), ...Object.keys(current)])]
+    .filter((field) => previous[field] !== current[field])
+    .sort();
+}
+function runtimeFingerprintDifferences(m, name, before, after) {
+  return changedRuntimeFields(runtimeFieldHashes(m, name, before), runtimeFieldHashes(m, name, after));
 }
 function loadManifest(file) {
   return validateManifest(
@@ -717,7 +742,7 @@ function composeArgs(m, files, args) {
     ...args,
   ];
 }
-function containerFingerprint(c) {
+function containerFingerprintInput(c) {
   const config = structuredClone(c.Config);
   for (const k of ['Image', 'Hostname', 'Labels']) delete config[k];
   // Docker emits mount maps in non-deterministic order between inspect calls.
@@ -733,7 +758,10 @@ function containerFingerprint(c) {
     processLabel: c.ProcessLabel,
     mountLabel: c.MountLabel,
   };
-  return hash({ config, host, mounts, security });
+  return { config, host, mounts, security };
+}
+function containerFingerprint(c) {
+  return hash(containerFingerprintInput(c));
 }
 function containerRecord(c) {
   return {
@@ -1584,9 +1612,9 @@ function createTool(options = {}) {
       receipt,
     };
   }
-  function up(m, files, name, expectedBinding) {
+  function up(m, files, name, expectedBinding, verifyFence = fence) {
     validateFiles(m);
-    fence(m); // fsync before spawning any potentially mutating subprocess.
+    verifyFence(m); // Require the durable fence before spawning a mutating child.
     docker(
       m,
       composeArgs(m, files, [
@@ -1606,7 +1634,7 @@ function createTool(options = {}) {
       undefined, expectedBinding,
     );
   }
-  function recordAttempt(m, receipt, name) {
+  function recordAttempt(m, receipt, name, persist = saveReceipt) {
     // Read just our service after Docker returns/fails. Never assume its ID survived.
     const ids = docker(m, [
       'ps',
@@ -1627,11 +1655,19 @@ function createTool(options = {}) {
         c.Config.Labels['com.docker.compose.service'] === name &&
         [m.images[name].imageId, m.images[name].previousImageId].includes(
           c.Image,
-        ) &&
-        baselineRuntimeFingerprint(m, name, c) ===
-          m.baselineContainers[name].configurationSha256,
+        ),
       'ATTEMPT_CONTAINER_UNSAFE',
     );
+    const fingerprint = baselineRuntimeFingerprint(m, name, c);
+    if (fingerprint !== m.baselineContainers[name].configurationSha256) {
+      const evidence = receipt.previousRuntimeFields?.[name];
+      receipt.runtimeFingerprintFailure = {
+        service: name, containerId: c.Id,
+        expected: m.baselineContainers[name].configurationSha256, observed: fingerprint,
+        fields: evidence ? changedRuntimeFields(evidence, runtimeFieldHashes(m, name, c)) : null,
+      };
+      throw new ReleaseError('ATTEMPT_RUNTIME_FINGERPRINT_DRIFT');
+    }
     if (m.composeNoDeps && c.Id !== receipt.currentIds[name])
       check(
         c.Config.Labels['com.docker.compose.version'] === m.composeNoDeps.version &&
@@ -1640,7 +1676,7 @@ function createTool(options = {}) {
       );
     receipt.currentIds[name] = c.Id;
     receipt.currentRecords[name] = containerRecord(c);
-    saveReceipt(m, receipt);
+    persist(m, receipt);
   }
   function restore(m, receipt) {
     check(
@@ -1698,6 +1734,8 @@ function createTool(options = {}) {
         previousContainers: Object.fromEntries(
           SERVICES.map((s) => [s, containerRecord(p.snapshot.containers[s])]),
         ),
+        previousRuntimeFields: Object.fromEntries(m.services.map((name) =>
+          [name, runtimeFieldHashes(m, name, p.snapshot.containers[name])])),
         previousConfigurationSha256: hash(p.snapshot.before),
         previousContext: {
           project: m.compose.project,
@@ -1751,6 +1789,7 @@ function createTool(options = {}) {
           services: p.changes,
         };
       } catch (error) {
+        receipt.activationFailure = failureCode(error);
         if (error.code === 'DOCKER_OPERATION_INDETERMINATE') {
           receipt.status = 'indeterminate';
           saveReceipt(m, receipt);
@@ -1762,6 +1801,7 @@ function createTool(options = {}) {
         try {
           return { ...restore(m, receipt), activationFailed: true };
         } catch (rollbackError) {
+          receipt.rollbackFailure = failureCode(rollbackError);
           receipt.status =
             rollbackError.code === 'DOCKER_OPERATION_INDETERMINATE'
               ? 'indeterminate'
@@ -1786,6 +1826,7 @@ function createTool(options = {}) {
       try {
         return restore(m, receipt);
       } catch (error) {
+        receipt.rollbackFailure = failureCode(error);
         receipt.status =
           error.code === 'DOCKER_OPERATION_INDETERMINATE'
             ? 'indeterminate'
@@ -1796,24 +1837,186 @@ function createTool(options = {}) {
       }
     });
   }
-  return { plan, activate, rollback };
+  function recoveryJournal(m) {
+    return path.join(m.stateDirectory, `${m.releaseId}.recovery.json`);
+  }
+  function recoveryEvidence(m, recovery) {
+    validateManifest(m);
+    keys(recovery, ['schemaVersion', 'manifestSha256', 'receiptSha256', 'fenceSha256',
+      'backend', 'settledEvidence'], 'RECOVERY_EVIDENCE');
+    validateContainerRecord(recovery.backend);
+    check(
+      recovery.schemaVersion === 1 && m.composeNoDeps && !m.compatibilityProfile &&
+        m.services.length === 2 && recovery.manifestSha256 === hash(m) &&
+        typeof recovery.settledEvidence === 'string' &&
+        /^[a-zA-Z0-9][a-zA-Z0-9./:_-]{2,127}$/.test(recovery.settledEvidence) &&
+        recovery.backend.id !== m.baselineContainers.backend.id &&
+        recovery.backend.imageId === m.images.backend.imageId &&
+        recovery.backend.status === 'running' && recovery.backend.exitCode === 0,
+      'RECOVERY_EVIDENCE',
+    );
+    privateDirectory(m.stateDirectory);
+    const receiptBytes = readProtected(receiptPath(m), true);
+    const fenceBytes = readProtected(fencePath(m), true);
+    check(hash(receiptBytes) === recovery.receiptSha256 &&
+      hash(fenceBytes) === recovery.fenceSha256, 'RECOVERY_ORIGINAL_JOURNAL_DRIFT');
+    const receipt = JSON.parse(receiptBytes);
+    const originalFence = JSON.parse(fenceBytes);
+    keys(originalFence, ['token', 'releaseId', 'manifestSha256', 'state'], 'RECOVERY_ORIGINAL_FENCE');
+    check(originalFence.releaseId === m.releaseId && originalFence.manifestSha256 === hash(m) &&
+      originalFence.state === 'indeterminate' &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(originalFence.token),
+    'RECOVERY_ORIGINAL_FENCE');
+    check(receipt.status === 'rollback-failed' && receipt.manifestSha256 === hash(m) &&
+      receipt.previousReleaseId === m.rollback.releaseId &&
+      receipt.previousConfigurationSha256 === m.compose.baselineConfigSha256 &&
+      receipt.approval === hash({manifest: hash(m), records: m.baselineContainers}),
+    'RECOVERY_ORIGINAL_RECEIPT');
+    equal(receipt.touched, ['backend'], 'RECOVERY_ORIGINAL_RECEIPT');
+    keys(receipt.currentRecords, [], 'RECOVERY_ORIGINAL_RECEIPT');
+    equal(receipt.previousContainers, m.baselineContainers, 'RECOVERY_ORIGINAL_RECEIPT');
+    equal(receipt.currentIds, Object.fromEntries(SERVICES.map((name) =>
+      [name, m.baselineContainers[name].id])), 'RECOVERY_ORIGINAL_RECEIPT');
+    equal(receipt.previousContext, {
+      project: m.compose.project, projectDirectory: m.compose.projectDirectory,
+      envFile: m.compose.envFile, files: m.compose.baselineFiles,
+    }, 'RECOVERY_ORIGINAL_RECEIPT');
+    equal(receipt.previousImages, Object.fromEntries(m.services.map((name) => [name, {
+      reference: m.images[name].previousReference, imageId: m.images[name].previousImageId,
+    }])), 'RECOVERY_ORIGINAL_RECEIPT');
+    equal(receipt.infrastructure, m.infrastructure, 'RECOVERY_ORIGINAL_RECEIPT');
+    return receipt;
+  }
+  function planRecovery(m, recovery) {
+    const receipt = recoveryEvidence(m, recovery);
+    check(!exists(recoveryJournal(m)), 'RECOVERY_JOURNAL_ALREADY_EXISTS');
+    // This is a provisional view of ownership for verification only. The original
+    // receipt and fence remain byte-for-byte unchanged.
+    receipt.currentIds.backend = recovery.backend.id;
+    receipt.currentRecords.backend = recovery.backend;
+    const snapshot = collect(m, receipt);
+    verifyState(m, snapshot, receipt, true);
+    const {backend, frontend} = snapshot.containers;
+    equal(containerRecord(backend), recovery.backend, 'RECOVERY_BACKEND_DRIFT');
+    equal(containerRecord(frontend), m.baselineContainers.frontend, 'RECOVERY_FRONTEND_DRIFT');
+    verifyRecoveryHealth(snapshot);
+    recoveryEvidence(m, recovery);
+    check(!exists(recoveryJournal(m)), 'RECOVERY_JOURNAL_ALREADY_EXISTS');
+    return {outcome: 'RECOVERY_PLAN', releaseId: m.releaseId, changes: ['frontend'],
+      token: hash({action: 'recover-frontend-v1', recovery: hash(recovery)}), receipt};
+  }
+  function verifyRecoveryHealth(snapshot) {
+    for (const name of ['backend', 'frontend', 'edge', 'postgres']) {
+      const state = snapshot.containers[name].State;
+      check(state.Running && (!state.Health || state.Health.Status === 'healthy'),
+        'RECOVERY_SERVICE_NOT_HEALTHY');
+    }
+  }
+  function recover(m, recovery, approval) {
+    return locks(m, () => {
+      const p = planRecovery(m, recovery);
+      check(HEX.test(approval) && approval === p.token, 'RECOVERY_APPROVAL_MISMATCH');
+      const file = recoveryJournal(m);
+      const receipt = {...p.receipt, recoveryApproval: p.token, recoveryEvidence: hash(recovery), status: 'prepared'};
+      const persist = (_m, record) => writePrivateJson(file, record);
+      const originalFence = () => recoveryEvidence(m, recovery);
+      writePrivateJson(file, receipt, true);
+
+      function change(name, candidate) {
+        try {
+          up(m, candidate ? m.compose.candidateFiles : m.compose.baselineFiles,
+            name, undefined, originalFence);
+        } catch (error) {
+          if (error.code === 'DOCKER_COMMAND_FAILED') recordAttempt(m, receipt, name, persist);
+          throw error;
+        }
+        recordAttempt(m, receipt, name, persist);
+        const snapshot = collect(m, receipt);
+        verifyState(m, snapshot, receipt, true);
+        const c = snapshot.containers[name];
+        check(c.Image === m.images[name][candidate ? 'imageId' : 'previousImageId'] &&
+          c.State.Running && (!c.State.Health || c.State.Health.Status === 'healthy'),
+        'RECOVERY_HEALTH_FAILED');
+        return snapshot;
+      }
+
+      const starting = collect(m, receipt);
+      verifyState(m, starting, receipt, true);
+      verifyRecoveryHealth(starting);
+      receipt.previousRuntimeFields = Object.fromEntries(m.services.map((name) =>
+        [name, runtimeFieldHashes(m, name, starting.containers[name])]));
+      receipt.status = 'activating';
+      receipt.touched.push('frontend');
+      persist(m, receipt);
+      try {
+        verifyRecoveryHealth(change('frontend', true));
+        originalFence();
+        receipt.status = 'active';
+        persist(m, receipt);
+        return {outcome: 'RECOVERED', releaseId: m.releaseId, services: ['frontend']};
+      } catch (error) {
+        receipt.recoveryFailure = failureCode(error);
+        if (error.code === 'DOCKER_OPERATION_INDETERMINATE') {
+          receipt.status = 'indeterminate';
+          persist(m, receipt);
+          throw new ReleaseError('RECOVERY_OPERATION_INDETERMINATE');
+        }
+        try {
+          originalFence();
+          verifyState(m, collect(m, receipt), receipt, true);
+          const restoreNames = ['frontend', 'backend'].filter((name) =>
+            receipt.currentIds[name] !== m.baselineContainers[name].id);
+          receipt.status = 'rolling-back';
+          persist(m, receipt);
+          for (const name of restoreNames) change(name, false);
+          const restored = collect(m, receipt);
+          verifyState(m, restored, receipt, true);
+          verifyRecoveryHealth(restored);
+          for (const name of m.services)
+            check(restored.containers[name].Image === m.images[name].previousImageId,
+              'RECOVERY_BASELINE_IMAGE_MISMATCH');
+          originalFence();
+          receipt.status = 'rolled-back';
+          persist(m, receipt);
+          return {outcome: 'RECOVERY_ROLLED_BACK', releaseId: m.releaseId,
+            services: restoreNames, activationFailed: true};
+        } catch (rollbackError) {
+          receipt.rollbackFailure = failureCode(rollbackError);
+          receipt.status = rollbackError.code === 'DOCKER_OPERATION_INDETERMINATE'
+            ? 'indeterminate' : 'rollback-failed';
+          persist(m, receipt);
+          throw new ReleaseError('RECOVERY_ROLLBACK_BLOCKED');
+        }
+      }
+    });
+  }
+  return { plan, activate, rollback, planRecovery, recover };
 }
 function main(argv) {
   check(argv.length >= 2, 'USAGE_plan_OR_activate_OR_rollback_MANIFEST');
   const [command, file, flag, approval] = argv;
-  check(['plan', 'activate', 'rollback'].includes(command), 'USAGE');
+  check(['plan', 'activate', 'rollback', 'recovery-plan', 'recover'].includes(command), 'USAGE');
   check(
-    command === 'activate'
+    command === 'recover'
+      ? argv.length === 5 && approval === '--approve'
+      : command === 'recovery-plan'
+        ? argv.length === 3
+        : command === 'activate'
       ? argv.length === 4 && flag === '--approve'
       : argv.length === 2,
     'USAGE',
   );
-  if (command !== 'plan')
+  if (!['plan', 'recovery-plan'].includes(command))
     check(process.platform === 'linux', 'ACTIVATION_REQUIRES_LINUX');
   const m = loadManifest(file);
   const tool = createTool();
-  const result =
-    command === 'activate' ? tool.activate(m, approval) : tool[command](m);
+  let result;
+  if (command === 'recover' || command === 'recovery-plan') {
+    const evidence = JSON.parse(readProtected(flag, true));
+    result = command === 'recover' ? tool.recover(m, evidence, argv[4]) : tool.planRecovery(m, evidence);
+  } else {
+    result = command === 'activate' ? tool.activate(m, approval) : tool[command](m);
+  }
   const report = {
     outcome: result.outcome,
     releaseId: result.releaseId,
@@ -1831,6 +2034,7 @@ module.exports = {
   containerRecord,
   feedGuardRecord,
   containerFingerprint,
+  runtimeFingerprintDifferences,
   networkFingerprint,
   volumeFingerprint,
   caddyPolicy,
@@ -1854,10 +2058,7 @@ if (require.main === module) {
     console.error(
       JSON.stringify({
         outcome: 'BLOCKED',
-        code:
-          error instanceof ReleaseError
-            ? error.code
-            : 'VALIDATION_OR_IO_FAILED',
+        code: failureCode(error),
         detail:
           'No raw Docker output or configuration is logged. Inspect protected release receipt before recovery.',
       }),

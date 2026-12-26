@@ -292,6 +292,14 @@ delta back to baseline on a clone. `containerFingerprint()` and raw fingerprints
 stored in receipts/currentRecords are unchanged. The same comparison is used in
 planning, attempted-container ownership checks, no-op and rollback, including
 partial rollout. Unknown drift and indeterminate operations still fail closed.
+
+The protected receipt retains per-field hashes of the original application
+runtime. If recreation produces an unexpected runtime fingerprint, the tool
+refuses to claim the attempted container and records
+`ATTEMPT_RUNTIME_FINGERPRINT_DRIFT`, the two full fingerprints and the
+changed field paths. It records the activation and rollback failure codes
+separately. Field values and raw Docker inspect output are excluded. An
+older receipt without per-field hashes cannot identify the historical fields.
 Mocked tests establish source behavior only; they do not establish production
 Compose execution or data compatibility of the actual production rollback pair.
 
@@ -496,6 +504,43 @@ Known completed child failures retain scoped verified rollback. Fences are remov
 only after a successfully verified activation/rollback and durable final receipt.
 The supervisor and Linux FD/process-group behavior require separate Phase 2B
 disposable Linux CLI acceptance. Local mock tests are not production readiness.
+
+### Recovery of a mixed backend/frontend release
+
+`recovery-plan MANIFEST EVIDENCE` applies to the specific partial state in
+which only the backend was attempted, the backend now runs the target image,
+the original frontend is still healthy, and the protected release receipt
+still has every baseline ID and no attempted container record. The original
+receipt must be `rollback-failed` and its matching fence `indeterminate`.
+
+Use a private evidence document with `schemaVersion: 1`,
+`manifestSha256` from the canonical manifest, `receiptSha256` and
+`fenceSha256` from the original file bytes, the full verifier
+`containerRecord` as `backend`, and a `settledEvidence` identifier for
+the operator's independent review of the completed Docker operation.
+Do not infer completion from flock availability. Check Docker operation
+ownership, the actual container and image identities, the reviewed runtime
+configuration, and the absence of outstanding daemon work. Prepare this
+record in protected files without copying raw Docker output into reports.
+
+After a successful recovery plan and separate authorization, run
+`recover MANIFEST EVIDENCE --approve RECOVERY_APPROVAL_TOKEN` with the same
+verified toolchain, Compose plugin, explicit daemon and operator environment.
+This token is specific to the recovery plan. The command revalidates the
+evidence under the original deployment and history locks. It verifies the
+full current backend record and the same runtime, infrastructure, image and
+creator checks used by the release workflow.
+
+Recovery writes a separate protected `<releaseId>.recovery.json` before the
+first recreation. It verifies both original incident artifacts before
+submitting any mutation. It recreates only the frontend on success.
+On a known completed failure where both application identities can be
+verified, it returns the attempted frontend and the adopted backend to their
+previous images in reverse order. A surviving baseline frontend needs no
+recreation. Uncertain execution or drift stops recovery. An existing recovery
+journal blocks replay. Preserve the original fence and receipt in all cases.
+The original fence still blocks ordinary release commands after recovery
+and requires its own later operator reconciliation.
 
 Normal release rollback **retains Trusted Proxy hardening**. The separate proxy
 removal procedure is not an application rollback. Edge is never recreated by this

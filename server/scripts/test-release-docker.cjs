@@ -9,17 +9,24 @@ const { execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const {
   createTool,
+  acquireLocks,
+  mutationProcess,
+  ReleaseError,
   hash,
   containerRecord,
   feedGuardRecord,
   networkFingerprint,
   volumeFingerprint,
   sanitizedEnvironment,
+  fencePath,
+  runtimeFingerprintDifferences,
 } = require('./verify-release-plan.cjs');
 const { range } = require('./verify-trusted-proxy-compose.cjs');
 const repo = path.resolve(__dirname, '../..');
 const project = `hoi4-release-test-${randomUUID().slice(0, 8)}`;
 const withFeedGuard = process.argv[5] === '--with-feedguard';
+const recoveryMode = process.argv[6];
+const mixedRecovery = ['--recover-frontend', '--recover-frontend-failure'].includes(recoveryMode);
 const feedGuardName = 'feedguard-static';
 const feedGuardBody = '<fixture>isolated FeedGuard</fixture>';
 let phase = 'preflight';
@@ -87,13 +94,14 @@ function write(name, value) {
 }
 async function main() {
   if (
-    !(process.argv.length === 5 || (process.argv.length === 6 && withFeedGuard)) ||
+    !(process.argv.length === 5 || (process.argv.length === 6 && withFeedGuard) ||
+      (process.argv.length === 7 && withFeedGuard && mixedRecovery)) ||
     process.argv[2] !== '--run' ||
     process.argv[3] !== '--expect-daemon' ||
     !/^[a-zA-Z0-9:-]+$/.test(process.argv[4])
   ) {
     console.log(
-      'NOT EXECUTED: use node server/scripts/test-release-docker.cjs --run --expect-daemon <approved-isolated-daemon-ID> [--with-feedguard]',
+      'NOT EXECUTED: use node server/scripts/test-release-docker.cjs --run --expect-daemon <approved-isolated-daemon-ID> [--with-feedguard [--recover-frontend|--recover-frontend-failure]]',
     );
     process.exitCode = 2;
     return;
@@ -140,20 +148,35 @@ async function main() {
       '',
       'FeedGuard fixture name must be unused on the isolated daemon',
     );
-  const [old] = json(['image', 'inspect', 'node:22-alpine']);
+  const productionImages = {
+    backend: [
+      'sha256:208edce139700efad7f29710cf0cee9786f72e878845bb2200494f522d5c9086',
+      'sha256:931b2437b81bf45a41bc17c3570c2f42798c1fd87f0269447ba3ca6d1a5e500b',
+    ],
+    frontend: [
+      'sha256:7115722c96c3343fceb12a6e2271f99bba85a9611d1b6314432df380b1a7b645',
+      'sha256:fdfeda1efeaed48bf794886e61567fb574063cd589074b7d73d0d8463b9f3dc3',
+    ],
+  };
+  const [old] = json(['image', 'inspect', mixedRecovery ? productionImages.backend[0] : 'node:22-alpine']);
   // Local development test image is used ONLY as a second Node runtime. Its app
   // is not started: entrypoint, environment, mounts and command are synthetic.
-  const [next] = json(['image', 'inspect', 'save-tracker-backend-test']);
+  const [next] = json(['image', 'inspect', mixedRecovery ? productionImages.backend[1] : 'save-tracker-backend-test']);
+  const [oldFrontend, nextFrontend] = mixedRecovery
+    ? productionImages.frontend.map((id) => json(['image', 'inspect', id])[0])
+    : [old, old];
   const [edgeImage] = json(['image', 'inspect', 'caddy:2.10-alpine']);
   const [postgresImage] = withFeedGuard
     ? json(['image', 'inspect', 'postgres:17-alpine'])
     : [];
   assert.notEqual(old.Id, next.Id);
-  assert.deepEqual(
-    next.Config,
-    old.Config,
-    'Fixture candidate must change content only, not image defaults',
-  );
+  if (mixedRecovery) {
+    assert.deepEqual([old.Id, next.Id, oldFrontend.Id, nextFrontend.Id],
+      [...productionImages.backend, ...productionImages.frontend]);
+    assert.equal(docker(m, ['compose', 'version', '--short']), '5.5.1');
+  } else {
+    assert.deepEqual(next.Config, old.Config, 'Fixture candidate must change content only, not image defaults');
+  }
   const allNetworks = json([
     'network',
     'inspect',
@@ -191,7 +214,7 @@ async function main() {
     'server.cjs',
     "require('http').createServer((q,s)=>s.end('isolated release fixture')).listen(Number(process.env.PORT),'0.0.0.0'); process.on('SIGTERM',()=>process.exit(0));",
   );
-  const environment = Object.fromEntries(
+  const environment = mixedRecovery ? {} : Object.fromEntries(
     [...old.Config.Env, ...next.Config.Env].map((v) => {
       const i = v.indexOf('=');
       return [v.slice(0, i), v.slice(i + 1)];
@@ -265,7 +288,17 @@ async function main() {
         ['application', 'database'],
         ['history:/app/data'],
       ),
-      frontend: nodeService(80, ['application']),
+      frontend: mixedRecovery ? {
+        image: oldFrontend.Id,
+        depends_on: { backend: { condition: 'service_healthy' } },
+        networks: ['application'],
+        healthcheck: {
+          test: recoveryMode === '--recover-frontend-failure'
+            ? ['CMD-SHELL', 'test "$$NGINX_VERSION" != 1.30.6 && wget -qO /dev/null http://127.0.0.1/']
+            : ['CMD', 'wget', '-qO', '/dev/null', 'http://127.0.0.1/'],
+          interval: '1s', timeout: '2s', retries: 8,
+        },
+      } : nodeService(80, ['application']),
       edge: {
         image: edgeImage.Id,
         command: [
@@ -313,12 +346,15 @@ async function main() {
       ...(withFeedGuard ? { 'caddy-data': {} } : {}),
     },
   };
+  if (mixedRecovery) base.services.backend.depends_on = {
+    migrate: { condition: 'service_completed_successfully' },
+  };
   const files = [
     write('docker-compose.yml', base),
     write('docker-compose.private-alpha.yml', {}),
     write('release-base.json', {}),
     write('previous-images.json', {
-      services: { backend: { image: old.Id }, frontend: { image: old.Id } },
+      services: { backend: { image: old.Id }, frontend: { image: oldFrontend.Id } },
     }),
     write(
       'docker-compose.private-alpha.proxy.yml',
@@ -335,7 +371,7 @@ async function main() {
   candidate[3] = {
     role: 'releaseImages',
     ...write('candidate-images.json', {
-      services: { backend: { image: next.Id }, frontend: { image: old.Id } },
+      services: { backend: { image: next.Id }, frontend: { image: nextFrontend.Id } },
     }),
   };
   const envFile = write(
@@ -501,7 +537,11 @@ async function main() {
   m = {
     schemaVersion: 1,
     releaseId: 'isolated-new',
-    sourceRevisions: {
+    sourceRevisions: mixedRecovery ? {
+      backend: '1c6d17fdb33a184d8cd4b610f992f95e7d3de517',
+      frontend: '1c6d17fdb33a184d8cd4b610f992f95e7d3de517',
+      operations: 'f478c8900a0b1c4df4b368743f2615e0ce0d93c6',
+    } : {
       backend: 'a'.repeat(40),
       frontend: 'b'.repeat(40),
       operations: 'c'.repeat(40),
@@ -524,13 +564,13 @@ async function main() {
         previousImageId: old.Id,
       },
       frontend: {
-        reference: old.Id,
-        imageId: old.Id,
-        previousReference: old.Id,
-        previousImageId: old.Id,
+        reference: nextFrontend.Id,
+        imageId: nextFrontend.Id,
+        previousReference: oldFrontend.Id,
+        previousImageId: oldFrontend.Id,
       },
     },
-    services: ['backend'],
+    services: mixedRecovery ? ['backend', 'frontend'] : ['backend'],
     baselineContainers: Object.fromEntries(
       Object.entries(containers).map(([s, c]) => [s, containerRecord(c)]),
     ),
@@ -571,6 +611,95 @@ async function main() {
     },
     stateDirectory,
   };
+  if (mixedRecovery) {
+    const value = (version) => version === null ? {present: false} : {present: true, value: version};
+    const changes = {
+      backend: {NODE_VERSION: ['22.23.3', '22.23.5']},
+      frontend: {
+        ACME_VERSION: ['0.3.1', null], NGINX_VERSION: ['1.28.3', '1.30.6'],
+        NJS_RELEASE: ['1', null], NJS_VERSION: ['0.9.6', null],
+      },
+    };
+    m.runtimeEnvironmentChanges = Object.fromEntries(m.services.map((name) => [name, {
+      previousImageId: m.images[name].previousImageId, imageId: m.images[name].imageId,
+      changes: Object.entries(changes[name]).map(([key, [previous, next]]) =>
+        ({key, before: value(previous), after: value(next)})),
+    }]));
+    m.composeNoDeps = {version: '5.5.1', baseline: {backend: {
+      containerId: m.baselineContainers.backend.id,
+      dependsOnSha256: hash(before.services.backend.depends_on),
+      evidence: 'isolated-fixture/observed-scoped-backend-creation',
+    }}};
+    phase = 'native mixed release and guarded recovery';
+    const attempts = [];
+    const inspectService = (name) => json(['inspect', docker(m, compose(files, ['ps', '--all', '--quiet', name]))])[0];
+    let failBackendObservation = true;
+    const controlled = createTool({
+      locks: acquireLocks,
+      docker(manifest, args, timeout, input) {
+        if (args.includes('up')) {
+          attempts.push(args.at(-1));
+          try {
+            mutationProcess(manifest, args, timeout);
+          } catch (error) {
+            if (recoveryMode === '--recover-frontend-failure' &&
+                args.at(-1) === 'frontend' && args.includes(candidate[3].path)) {
+              assert.equal(error.code, 'DOCKER_COMMAND_FAILED');
+              assert.equal(inspectService('frontend').State.Health.Status, 'unhealthy');
+              console.log('CANDIDATE_FRONTEND_HEALTH=unhealthy; native Compose exited with failure');
+            }
+            throw error;
+          }
+          return '';
+        }
+        if (args[0] === 'ps' && args.includes('label=com.docker.compose.service=backend') && failBackendObservation) {
+          failBackendObservation = false;
+          throw new ReleaseError('DOCKER_COMMAND_FAILED');
+        }
+        return docker(manifest, args, timeout, input);
+      },
+    });
+    const initial = controlled.plan(m);
+    assert.deepEqual(initial.changes, ['backend', 'frontend']);
+    assert.throws(() => controlled.activate(m, initial.token), {message: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED'});
+    assert.deepEqual(attempts, ['backend']);
+    const liveBackend = inspectService('backend');
+    const backend = containerRecord(liveBackend);
+    const differences = runtimeFingerprintDifferences(m, 'backend', containers.backend, liveBackend);
+    console.log('RECREATED_BACKEND_RUNTIME_FIELDS=' + JSON.stringify(differences));
+    write('synthetic-mixed-backend-inspect.json', liveBackend);
+    assert.equal(backend.imageId, next.Id);
+    assert.equal(inspectService('frontend').Id, m.baselineContainers.frontend.id);
+    assertProtectedFixtures();
+    const receiptFile = path.join(stateDirectory, `${m.releaseId}.json`);
+    const beforeReceipt = fs.readFileSync(receiptFile);
+    const beforeFence = fs.readFileSync(fencePath(m));
+    assert.equal(JSON.parse(beforeReceipt).status, 'rollback-failed');
+    assert.equal(JSON.parse(beforeFence).state, 'indeterminate');
+    const incident = {
+      schemaVersion: 1, manifestSha256: hash(m), receiptSha256: hash(beforeReceipt),
+      fenceSha256: hash(beforeFence), backend, settledEvidence: 'isolated/native-supervisor-completed',
+    };
+    const planning = controlled.planRecovery(m, incident);
+    assert.deepEqual(planning.changes, ['frontend']);
+    const result = controlled.recover(m, incident, planning.token);
+    assertProtectedFixtures();
+    assert.deepEqual(fs.readFileSync(receiptFile), beforeReceipt);
+    assert.deepEqual(fs.readFileSync(fencePath(m)), beforeFence);
+    if (recoveryMode === '--recover-frontend') {
+      assert.equal(result.outcome, 'RECOVERED');
+      assert.deepEqual(attempts, ['backend', 'frontend']);
+      assert.equal(inspectService('backend').Id, backend.id);
+      assert.equal(inspectService('frontend').Image, nextFrontend.Id);
+    } else {
+      assert.equal(result.outcome, 'RECOVERY_ROLLED_BACK');
+      assert.deepEqual(attempts, ['backend', 'frontend', 'frontend', 'backend']);
+      assert.equal(inspectService('backend').Image, old.Id);
+      assert.equal(inspectService('frontend').Image, oldFrontend.Id);
+    }
+    console.log(`PASS native ${result.outcome} with exact release images, original journals, FeedGuard XML and protected PostgreSQL/history`);
+    return;
+  }
   phase = 'Linux flock primitive';
   const lockTest = `const fs=require('fs'),a=require('/tool/verify-release-plan.cjs'); const d=fs.mkdtempSync('/tmp/release-lock-'); fs.chmodSync(d,448); for(const n of ['a','b','c'])fs.writeFileSync(d+'/'+n,'',{mode:384}); const m={locks:{deployment:d+'/a',historyBackup:d+'/b'}}; a.acquireLocks(m,()=>{for(const locks of [m.locks,{deployment:d+'/c',historyBackup:d+'/b'}]){let blocked=false;try{a.acquireLocks({locks},()=>{})}catch(e){blocked=e.code==='LOCK_BLOCKED'}if(!blocked)throw Error('lock not held')}}); a.acquireLocks(m,()=>{}); console.log('PASS Linux deployment/backup flock contention and release');`;
   console.log(
@@ -704,6 +833,11 @@ main()
     if (/^[a-f0-9]{64}$/.test(feedGuardId || '')) {
       try {
         docker(m, ['stop', feedGuardId]);
+        if (mixedRecovery) {
+          const [retained] = json(['inspect', '--type', 'container', feedGuardId]);
+          assert.equal(retained.Config.Labels['hoi4.release.rehearsal'], project);
+          docker(m, ['rename', feedGuardId, `${project}-retained-feedguard`]);
+        }
       } catch {
         console.error('FeedGuard fixture stop failed; inspect the retained container manually');
         process.exitCode = 1;
