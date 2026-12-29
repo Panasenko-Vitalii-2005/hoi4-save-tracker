@@ -22,9 +22,19 @@ node server/scripts/controlled-backend-rollback.cjs plan MANIFEST SEALED_INCIDEN
 node server/scripts/controlled-backend-rollback.cjs execute MANIFEST SEALED_INCIDENT WINDOW_EVIDENCE --approve TOKEN
 ```
 
-The first command is read-only. Use the new approval token for this action only.
-The second command repeats the checks under the original deployment and
-history-backup locks. The separate, exclusive journal takes the name
+The first command is read-only. The operator running both commands must be
+able to traverse the host path to the local `analysis-history` volume, list
+its results directory, and open the recent index, any shared index, and stored
+artifacts for reading. Docker access alone does not grant these filesystem
+permissions. Use the existing reviewed operator invocation, including
+[interactive sudo when required](application-release-workflow.md#private-state-and-locks).
+Keep the Docker volume permissions as installed.
+
+Use the new approval token for this action only. Execute rechecks access under
+the original deployment and history-backup locks immediately before recording
+and submitting the first Docker mutation. `ANALYSIS_HISTORY_ACCESS_DENIED`
+blocks the operation before stopping the backend or creating a rollback journal.
+The separate, exclusive journal takes the name
 `<releaseId>.backend-rollback.json` in the original private state directory.
 It records each submitted Docker operation before the supervised child runs.
 Original receipt and fence bytes are rechecked at each mutation and are

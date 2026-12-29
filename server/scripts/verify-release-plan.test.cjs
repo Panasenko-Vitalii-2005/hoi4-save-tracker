@@ -3,9 +3,11 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { gzipSync } = require('node:zlib');
 const { execFileSync } = require('node:child_process');
 const { fixture, id, image } = require('./release-test-fixture.cjs');
 const {createFinalizer} = require('./finalize-deployed-release.cjs');
+const {createExecutor} = require('./controlled-backend-rollback.cjs');
 const {
   validateManifest,
   createTool,
@@ -17,6 +19,7 @@ const {
   matchesBaselineRuntimeFingerprint,
   fencePath,
   feedGuardRecord,
+  volumeFingerprint,
 } = require('./verify-release-plan.cjs');
 const upCalls = (f) => f.calls.filter((c) => c.includes('up'));
 function use(t, services) {
@@ -43,8 +46,7 @@ test('read-only plan validates five ordered files and emits no receipt', (t) => 
 
 const DEPENDENCY_LABEL = 'com.docker.compose.depends_on';
 const VERSION_LABEL = 'com.docker.compose.version';
-function scopedComposeFixture(t) {
-  const f = use(t, ['backend', 'frontend']);
+function scopedComposeFixture(t, f = use(t, ['backend', 'frontend'])) {
   const dependencies = {
     backend: { migrate: { condition: 'service_completed_successfully', required: true } },
     frontend: { backend: { condition: 'service_healthy', required: true } },
@@ -327,8 +329,7 @@ test('legacy finalization rejects protected drift and changing data without chan
   preserved();
 });
 
-function mixedRecoveryFixture(t) {
-  const f = scopedComposeFixture(t);
+function mixedRecoveryFixture(t, f = scopedComposeFixture(t)) {
   const m = f.manifest;
   f.faults.failBackendAttemptRead = true;
   assert.throws(() => f.tool.activate(m, f.tool.plan(m).token), {
@@ -364,6 +365,148 @@ test('mixed recovery recreates only frontend and preserves the incident artifact
   assert.deepEqual(upCalls(f).map(c => c.at(-1)), ['backend','frontend']);
   assert.equal(f.recoveryJournal().status, 'active');
   assert.throws(() => f.tool.recover(m, f.incident, p.token), {message:'RECOVERY_JOURNAL_ALREADY_EXISTS'});
+  f.preserved();
+});
+
+function controlledRollbackFixture(t) {
+  const f = scopedComposeFixture(t, withFeedGuard(use(t, ['backend', 'frontend'])));
+  const m = f.manifest;
+  const backend = f.containers.backend;
+  const folder = fs.realpathSync(f.root);
+  const results = path.join(folder, 'analysis-results');
+  fs.mkdirSync(results);
+  const key = id('history-artifact');
+  const artifact = path.join(results, `${key}.json.gz`);
+  const savedAt = '2026-01-01T00:00:00Z';
+  fs.writeFileSync(artifact, gzipSync(JSON.stringify({formatVersion: 1, hash: key, savedAt, result: {fixture: true}})));
+  fs.writeFileSync(path.join(folder, 'recent-analyses.json'), JSON.stringify({
+    items: [{hash: key, fileName: 'fixture', analyzedAt: savedAt, hasPersistedResult: true}],
+  }));
+  f.volume.Mountpoint = folder;
+  m.infrastructure.volumes = {'analysis-history': {name: f.volume.Name, sha256: volumeFingerprint(f.volume)}};
+  const history = {
+    HOI4_RECENT_ANALYSES_FILE: '/app/data/recent-analyses.json',
+    HOI4_SHARED_ANALYSES_FILE: '/app/data/shared-analyses.json',
+    HOI4_ANALYSIS_RESULTS_DIR: '/app/data/analysis-results',
+  };
+  backend.Config.Env.push(...Object.entries(history).map(([name, value]) => `${name}=${value}`));
+  backend.Mounts.push({Type: 'volume', Name: f.volume.Name, Source: folder, Destination: '/app/data', RW: true});
+  for (const model of [f.before, f.after]) {
+    model.volumes = {'analysis-history': {name: f.volume.Name}};
+    Object.assign(model.services.backend.environment, history);
+    model.services.backend.volumes.push({type: 'volume', source: 'analysis-history', target: '/app/data'});
+  }
+  for (const service of m.services) {
+    const image = m.images[service];
+    const c = f.containers[service];
+    image.reference = image.imageId;
+    image.previousReference = image.previousImageId;
+    c.Config.Image = f.before.services[service].image = image.previousReference;
+    f.after.services[service].image = image.reference;
+    c.Config.Labels['com.docker.compose.config-hash'] = hash(f.before.services[service]);
+    m.baselineContainers[service] = containerRecord(c);
+  }
+  f.refresh();
+  const sealed = mixedRecoveryFixture(t, f);
+  const mutations = [];
+  let locked = false;
+  const executor = createExecutor(m, sealed.incident, 'isolated/exclusive-window', {
+    imageEvidence: f.toolOptions.imageEvidence,
+    locks(manifest, operation) {
+      assert.deepEqual(manifest.locks, m.locks);
+      locked = true;
+      try {
+        return operation();
+      } finally {
+        locked = false;
+      }
+    },
+    docker(args, input) {
+      if (args[0] === 'info' && args.at(-1) === '{{.ServerVersion}}') return '29.8.0';
+      if (args[0] === 'inspect' && args[1] === '--type' && !args.includes(f.feedGuard.Id))
+        return f.docker(m, ['inspect', ...args.slice(3)]);
+      if (args[0] === 'ps' && args.length === 3)
+        return Object.values(f.containers).filter(c => c.State.Running).map(c => c.Id).join('\n');
+      if (args[0] === 'exec' && args[1] === '-i')
+        return JSON.stringify({readOnly: 'on', clients: backend.State.Running ? 1 : 0, owners: []});
+      return f.toolOptions.docker(m, args, undefined, input);
+    },
+    mutate(args, policy) {
+      assert(locked);
+      mutations.push(policy.action);
+      if (policy.action === 'create') {
+        f.toolOptions.docker(m, args);
+        backend.Created = new Date().toISOString();
+        backend.State.Running = false;
+        backend.State.Status = 'created';
+      } else {
+        assert.equal(policy.containerId, backend.Id);
+        backend.State.Running = policy.action === 'start';
+        backend.State.Status = backend.State.Running ? 'running' : 'exited';
+      }
+    },
+  });
+  return {
+    ...sealed, executor, backend, folder, artifact, mutations, isLocked: () => locked,
+    journal: path.join(m.stateDirectory, `${m.releaseId}.backend-rollback.json`),
+  };
+}
+
+test('controlled rollback plan blocks EACCES traversing the host history path', (t) => {
+  const f = controlledRollbackFixture(t);
+  const before = structuredClone(f.backend);
+  const realpath = fs.realpathSync;
+  t.mock.method(fs, 'realpathSync', (file, ...args) => {
+    if (file === f.folder) throw Object.assign(new Error('permission denied'), {code: 'EACCES'});
+    return realpath(file, ...args);
+  });
+  assert.throws(() => f.executor.plan(), {code: 'ANALYSIS_HISTORY_ACCESS_DENIED'});
+  assert.deepEqual(f.mutations, []);
+  assert.deepEqual(upCalls(f).map(call => call.at(-1)), ['backend']);
+  assert.deepEqual(f.backend, before);
+  assert(!fs.existsSync(f.journal));
+  f.preserved();
+});
+
+test('controlled rollback rechecks access under both locks before stopping the backend', (t) => {
+  const f = controlledRollbackFixture(t);
+  const token = f.executor.plan().approvalToken;
+  const before = structuredClone(f.backend);
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (file === f.artifact) {
+      assert(f.isLocked());
+      throw Object.assign(new Error('permission denied'), {code: 'EACCES'});
+    }
+    return open(file, ...args);
+  });
+  assert.throws(() => f.executor.execute(token), {code: 'ANALYSIS_HISTORY_ACCESS_DENIED'});
+  assert.deepEqual(f.mutations, []);
+  assert.deepEqual(upCalls(f).map(call => call.at(-1)), ['backend']);
+  assert.deepEqual(f.backend, before);
+  assert(!fs.existsSync(f.journal));
+  f.preserved();
+});
+
+test('controlled rollback with readable history still restores the approved backend and preserves provenance', (t) => {
+  const f = controlledRollbackFixture(t);
+  const before = structuredClone(f.containers);
+  const history = fs.readFileSync(f.artifact);
+  const result = f.executor.execute(f.executor.plan().approvalToken);
+  assert.equal(result.outcome, 'BACKEND_ROLLED_BACK');
+  assert.deepEqual(f.mutations, ['stop', 'create', 'start']);
+  assert.notEqual(f.backend.Id, before.backend.Id);
+  assert.equal(f.backend.Image, f.manifest.images.backend.previousImageId);
+  assert.equal(f.backend.State.Status, 'running');
+  before.backend = f.backend;
+  assert.deepEqual(f.containers, before);
+  assert.deepEqual(fs.readFileSync(f.artifact), history);
+  const journal = JSON.parse(fs.readFileSync(f.journal, 'utf8'));
+  assert.equal(journal.status, 'completed');
+  assert.equal(journal.coldAudit.artifactCount, 1);
+  assert.deepEqual(journal.operations.map(({step, result}) => [step, result]),
+    [['stop-candidate', 'completed'], ['create-baseline', 'completed'], ['start-baseline', 'completed']]);
+  assert.deepEqual(f.record(), f.manifest.infrastructure.feedGuard);
   f.preserved();
 });
 
@@ -545,7 +688,9 @@ function pinCaddy(f, adapted = f.caddy, active = f.caddy) {
   f.manifest.security.activeConfigSha256 = hash(active);
 }
 function useFeedGuard(t) {
-  const f = use(t, ['backend', 'frontend']);
+  return withFeedGuard(use(t, ['backend', 'frontend']));
+}
+function withFeedGuard(f) {
   feedGuardRoute(f);
   pinCaddy(f);
   const proxy = f.networks.proxy_link;
@@ -563,6 +708,7 @@ function useFeedGuard(t) {
     Image: image('feedguard'),
     NetworkSettings: { Networks: { [proxy.Name]: attachment } },
   };
+  const feedGuardId = feedGuard.Id;
   feedGuard.Config.Labels = null;
   const endpoints = {
     [feedGuard.Id]: {
@@ -574,7 +720,7 @@ function useFeedGuard(t) {
   const record = () => feedGuardRecord(feedGuard, { ...proxy, Containers: endpoints });
   f.manifest.infrastructure.feedGuard = record();
   const docker = (m, args, ...rest) => {
-    if (args[0] === 'inspect' && args[2] === 'container')
+    if (args[0] === 'inspect' && args[2] === 'container' && args[3] === feedGuardId)
       return JSON.stringify([feedGuard]);
     const result = f.docker(m, args, ...rest);
     if (args[0] !== 'network' || args[2] !== proxy.Id) return result;

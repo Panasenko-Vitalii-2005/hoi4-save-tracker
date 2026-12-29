@@ -26,7 +26,7 @@ function check(value, code) {
 function fileIdentity(stat) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(':');
 }
-function bytes(file, limit, optional = false) {
+function withHistoryFile(file, optional, read) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -35,15 +35,20 @@ function bytes(file, limit, optional = false) {
     throw e;
   }
   try {
+    return read(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+function bytes(file, limit, optional = false) {
+  return withHistoryFile(file, optional, (fd) => {
     const before = fs.fstatSync(fd, {bigint: true});
     check(before.isFile() && before.size <= BigInt(limit), 'COLD_AUDIT_FILE_UNSAFE');
     const content = fs.readFileSync(fd);
     const after = fs.lstatSync(file, {bigint: true});
     check(after.isFile() && fileIdentity(before) === fileIdentity(after), 'COLD_AUDIT_FILE_MOVED');
     return content;
-  } finally {
-    fs.closeSync(fd);
-  }
+  });
 }
 function integer(env, name, fallback) {
   const value = Number(env[name] ?? fallback);
@@ -83,7 +88,7 @@ function readShared(folder) {
   });
 }
 
-function audit(m, snapshot, docker, runningBackendId = null) {
+function historyVolume(m, docker) {
   const specification = m.infrastructure.volumes['analysis-history'];
   check(specification, 'COLD_AUDIT_HISTORY_VOLUME');
   const [volume] = JSON.parse(docker(['volume', 'inspect', specification.name]));
@@ -92,7 +97,45 @@ function audit(m, snapshot, docker, runningBackendId = null) {
   'COLD_AUDIT_HISTORY_VOLUME');
   const folder = volume.Mountpoint;
   check(fs.realpathSync(folder) === folder && fs.lstatSync(folder).isDirectory(), 'COLD_AUDIT_HISTORY_PATH');
+  return {specification, folder};
+}
 
+function resultsDirectory(folder) {
+  const results = path.join(folder, 'analysis-results');
+  check(fs.realpathSync(results) === results && fs.lstatSync(results).isDirectory(), 'COLD_AUDIT_RESULTS_PATH');
+  return results;
+}
+
+function resultEntries(results) {
+  const entries = fs.readdirSync(results, {withFileTypes: true});
+  check(entries.length <= 20_000, 'COLD_AUDIT_SIZE');
+  return entries;
+}
+
+function checkHistoryAccess(m, docker) {
+  const readable = (file, optional = false) => withHistoryFile(file, optional, (fd) => {
+    check(fs.fstatSync(fd).isFile(), 'COLD_AUDIT_FILE_UNSAFE');
+  });
+  try {
+    const {folder} = historyVolume(m, docker);
+    readable(path.join(folder, 'recent-analyses.json'));
+    readable(path.join(folder, 'shared-analyses.json'), true);
+    const results = resultsDirectory(folder);
+    for (const entry of resultEntries(results)) {
+      if (ARTIFACT.test(entry.name)) {
+        check(entry.isFile(), 'COLD_AUDIT_FILE_UNSAFE');
+        readable(path.join(results, entry.name));
+      }
+    }
+  } catch (error) {
+    if (error.code === 'EACCES' || error.code === 'EPERM')
+      throw new ReleaseError('ANALYSIS_HISTORY_ACCESS_DENIED');
+    throw error;
+  }
+}
+
+function audit(m, snapshot, docker, runningBackendId = null) {
+  const {specification, folder} = historyVolume(m, docker);
   const env = snapshot.before.services.backend.environment;
   check(env.HOI4_RECENT_ANALYSES_FILE === '/app/data/recent-analyses.json' &&
     env.HOI4_SHARED_ANALYSES_FILE === '/app/data/shared-analyses.json' &&
@@ -123,11 +166,9 @@ function audit(m, snapshot, docker, runningBackendId = null) {
   const recent = readRecent(folder, env);
   const shared = readShared(folder);
   const sharedHashes = new Set(shared.map((row) => row.hash));
-  const results = path.join(folder, 'analysis-results');
-  check(fs.realpathSync(results) === results && fs.lstatSync(results).isDirectory(), 'COLD_AUDIT_RESULTS_PATH');
+  const results = resultsDirectory(folder);
   const directoryIdentity = fileIdentity(fs.lstatSync(results, {bigint: true}));
-  const entries = fs.readdirSync(results, {withFileTypes: true});
-  check(entries.length <= 20_000, 'COLD_AUDIT_SIZE');
+  const entries = resultEntries(results);
   const observed = new Map();
   let total = 0;
   let possibleEviction = false;
@@ -168,4 +209,4 @@ function audit(m, snapshot, docker, runningBackendId = null) {
   };
 }
 
-module.exports = {audit};
+module.exports = {audit, checkHistoryAccess};

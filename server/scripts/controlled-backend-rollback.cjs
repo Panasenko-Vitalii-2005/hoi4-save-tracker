@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const v = require('./verify-release-plan.cjs');
-const {audit} = require('./release-cold-retention.cjs');
+const {audit, checkHistoryAccess} = require('./release-cold-retention.cjs');
 
 const CREATE = ['up', '--no-start', '--no-deps', '--no-build', '--pull', 'never', '--force-recreate', 'backend'];
 const HEX = /^[a-f0-9]{64}$/;
@@ -51,7 +51,7 @@ function createExecutor(m, incident, window, options = {}) {
   const forSide = (side) => side === 'baseline' ? m.compose.baselineFiles : m.compose.candidateFiles;
   const imageFor = (side) => side === 'baseline' ? image.previousImageId : image.imageId;
 
-  function plan() {
+  function inspectPlan() {
     check(typeof window === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9./:_-]{2,127}$/.test(window),
       'EXCLUSIVE_WINDOW_EVIDENCE_REQUIRED');
     check(m.infrastructure.feedGuard && m.infrastructure.volumes['analysis-history'] &&
@@ -75,9 +75,15 @@ function createExecutor(m, incident, window, options = {}) {
       approvalToken: token(), snapshot};
   }
 
+  function plan() {
+    const result = inspectPlan();
+    checkHistoryAccess(m, docker);
+    return result;
+  }
+
   function execute(approval) {
     return lock(m, () => {
-      const p = plan();
+      const p = inspectPlan();
       check(HEX.test(approval) && approval === p.approvalToken, 'BACKEND_ROLLBACK_APPROVAL_MISMATCH');
       const initial = p.snapshot.containers.backend;
       const expectedRuntime = v.baselineRuntimeFingerprint(m, 'backend', initial);
@@ -89,8 +95,8 @@ function createExecutor(m, incident, window, options = {}) {
         sourceRuntimeFields: v.runtimeFieldHashes(m, 'backend', initial),
         status: 'prepared', operations: [],
       };
-      v.writePrivateJson(file, journal, true);
       const persist = () => v.writePrivateJson(file, journal);
+      let journalCreated = false;
       let dataBefore;
       let oldStartSubmitted = false;
       let createdByAttempt;
@@ -101,6 +107,11 @@ function createExecutor(m, incident, window, options = {}) {
         check(current?.Id === expectedId, 'BACKEND_CHANGED_BEFORE_MUTATION');
         if (policy.action !== 'stop')
           check(!current?.State.Running, 'BACKEND_ALREADY_RUNNING');
+        if (!journalCreated) {
+          checkHistoryAccess(m, docker);
+          v.writePrivateJson(file, journal, true);
+          journalCreated = true;
+        }
         const entry = {step: label, at: new Date().toISOString(), result: 'submitted'};
         journal.operations.push(entry);
         persist();
@@ -252,6 +263,7 @@ function createExecutor(m, incident, window, options = {}) {
         return {outcome: 'BACKEND_ROLLED_BACK', releaseId: m.releaseId, journal: file,
           backendId: id, imageId: image.previousImageId};
       } catch (error) {
+        if (!journalCreated) throw error;
         journal.failure = failure(error);
         if (journal.failure === 'DOCKER_OPERATION_INDETERMINATE') {
           journal.status = 'indeterminate';
@@ -306,7 +318,11 @@ if (require.main === module) {
   try {
     main(process.argv.slice(2));
   } catch (error) {
-    console.error(JSON.stringify({outcome: 'BLOCKED', code: failure(error)}));
+    const code = failure(error);
+    const result = {outcome: 'BLOCKED', code};
+    if (code === 'ANALYSIS_HISTORY_ACCESS_DENIED')
+      result.detail = 'The operator must be able to read the local analysis-history volume directly.';
+    console.error(JSON.stringify(result));
     process.exitCode = 1;
   }
 }
