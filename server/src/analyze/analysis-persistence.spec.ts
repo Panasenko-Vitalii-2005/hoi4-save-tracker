@@ -196,9 +196,10 @@ describe('computed result versus durable owned persistence', () => {
     expect(
       (await memory.listForUser(user.id))[0].historyMetadata,
     ).toBeDefined();
-    await expect(controller.openResult(user, response.hash)).resolves.toEqual(
-      computed,
-    );
+    await expect(controller.openResult(user, response.hash)).resolves.toEqual({
+      ...computed,
+      gameVersion: '1.19.2',
+    });
     await expect(users.list('another-user')).resolves.toEqual([]);
   });
 

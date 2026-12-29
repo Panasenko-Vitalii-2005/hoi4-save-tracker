@@ -116,7 +116,10 @@ describe('UserAnalysesService ownership isolation', () => {
       'b-shared-name.hoi4',
     );
     expect(JSON.stringify(a)).not.toMatch(/global-b|legacy-private/);
-    await expect(service.getResult(A, A1)).resolves.not.toBeNull();
+    const reopened = await service.getResult(A, A1);
+    expect(reopened?.gameVersion).toBe('1.0');
+    expect(reopened).not.toHaveProperty('campaignId');
+    expect((await results.get(A1))?.gameVersion).toBeUndefined();
     await expect(service.getResult(A, H)).resolves.not.toBeNull();
     await expect(service.getResult(A, B1)).resolves.toBeNull();
     await expect(service.getResult(A, L)).resolves.toBeNull();
@@ -760,7 +763,7 @@ describe('UserAnalysesService ownership isolation', () => {
     jest
       .spyOn(ownership, 'hasOwnership')
       .mockRejectedValueOnce(new Error('database unavailable'));
-    const get = jest.spyOn(results, 'get');
+    const get = jest.spyOn(results, 'getWithContext');
 
     await expect(service.getResult(A, A1)).rejects.toThrow(
       'database unavailable',

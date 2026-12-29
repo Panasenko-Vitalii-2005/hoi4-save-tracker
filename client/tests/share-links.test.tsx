@@ -617,10 +617,11 @@ describe("public /share route", () => {
     await resolve();
     const list = container.querySelector(".analyzer-view-tabs[role='tablist']")!;
     const tabs = Array.from(list.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
-    expect(tabs).toHaveLength(8);
+    expect(tabs).toHaveLength(9);
     expect(list.getAttribute("aria-label")).toBe(i18n.t("analysis.viewsLabel"));
     expect(tabs[0].textContent).toBe(i18n.t("analysis.sections.overview"));
     expect(tabs[1].textContent).toBe(i18n.t("countryComparison.tab"));
+    expect(tabs[2].textContent).toBe(i18n.t("briefing.title"));
 
     const expectSelection = (selected: number) => {
       expect(document.activeElement).toBe(tabs[selected]);
@@ -648,7 +649,8 @@ describe("public /share route", () => {
       ["ArrowLeft", last],
       ["ArrowRight", 0],
       ["ArrowRight", 1],
-      ["ArrowLeft", 0],
+      ["ArrowRight", 2],
+      ["ArrowLeft", 1],
       ["End", last],
       ["Home", 0],
     ] as const) {

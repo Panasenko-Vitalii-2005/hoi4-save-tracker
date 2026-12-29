@@ -29,6 +29,15 @@ function gameVersion(value: unknown): string | null {
     : null;
 }
 
+/** Expose the numeric version without the release name, build hash or checksum. */
+export function numericSaveGameVersion(
+  version: string | null,
+): string | undefined {
+  return /(?:^v?|\sv)(\d{1,6}(?:\.\d{1,6}){1,3})(?:\.[a-f\d]{4,16})?(?=$|[ \t(])/i.exec(
+    version ?? '',
+  )?.[1];
+}
+
 function playerCountryTag(value: unknown): string | null {
   return typeof value === 'string' && /^[A-Z][A-Z0-9]{2}$/.test(value)
     ? value

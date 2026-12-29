@@ -503,8 +503,13 @@ export interface CountryArmyHierarchySummary {
 /** World totals — same shape as CountryStats minus the tag. */
 export type CountryTotals = Omit<CountryStats, "tag">;
 
+export type RulingIdeology = "communism" | "democratic" | "fascism" | "neutrality";
+
 export interface AnalyzeResult {
   game_date: string;
+  gameVersion?: string;
+  stateIndustryAvailable?: boolean;
+  rulingIdeologies?: Partial<Record<string, RulingIdeology>>;
   file_size_mb: number;
   parse_seconds: number;
   active_countries: number;

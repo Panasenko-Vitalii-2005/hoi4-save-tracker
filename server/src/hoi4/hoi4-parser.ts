@@ -13,6 +13,7 @@ import * as fs from 'fs';
 import {
   findDirectBlocks,
   parseGlobalNavalLossHistory,
+  readDirectScalar,
 } from './naval-loss/global-history.parser';
 import { aggregateCreditedNavalKills } from './naval-loss/naval-kill.aggregator';
 import { resolveCreditedNavalKills } from './naval-loss/naval-kill.resolver';
@@ -59,6 +60,7 @@ import {
   type CountryProductionIndex,
 } from './country-production.index';
 import {
+  numericSaveGameVersion,
   parseSaveComparisonContext,
   type SaveComparisonContext,
 } from './save-comparison-context';
@@ -113,8 +115,15 @@ export interface CountryStats {
 /** World totals mirror CountryStats without the tag. */
 export type CountryTotals = Omit<CountryStats, 'tag'>;
 
+type RulingIdeology = 'communism' | 'democratic' | 'fascism' | 'neutrality';
+
 export interface AnalyzeResult {
   game_date: string;
+  /** Numeric version from the save header, when recognized. */
+  gameVersion?: string;
+  /** Whether the physical industry pass found recognizable state records. */
+  stateIndustryAvailable?: boolean;
+  rulingIdeologies?: Partial<Record<string, RulingIdeology>>;
   file_size_mb: number;
   parse_seconds: number;
   active_countries: number;
@@ -1420,7 +1429,9 @@ export function analyzeSave(
     phaseStart = now;
   };
   const content = readSave(filePath, validateInput, uploadPolicy);
-  onComparisonContext?.(parseSaveComparisonContext(content));
+  const comparisonContext = parseSaveComparisonContext(content);
+  onComparisonContext?.(comparisonContext);
+  const gameVersion = numericSaveGameVersion(comparisonContext.gameVersion);
   finishPhase('saveReadAndContext');
 
   const sizeMb =
@@ -1436,6 +1447,30 @@ export function analyzeSave(
     topLevelBlocks,
   );
   const countryBlockByTag = buildCountryBlockByTag(countryProductionIndex);
+  const rulingIdeologies: Partial<Record<string, RulingIdeology>> = {};
+  for (const {
+    countryTag,
+    countryBlock,
+    politicsBlock,
+  } of countryProductionIndex) {
+    if (!politicsBlock || countryBlockByTag.get(countryTag) !== countryBlock) {
+      continue;
+    }
+    const ideology = readDirectScalar(
+      content,
+      politicsBlock.bodyStart,
+      politicsBlock.bodyEnd,
+      'ruling_party',
+    );
+    if (
+      ideology === 'communism' ||
+      ideology === 'democratic' ||
+      ideology === 'fascism' ||
+      ideology === 'neutrality'
+    ) {
+      rulingIdeologies[countryTag] = ideology;
+    }
+  }
   finishPhase('countryStructuralIndex');
   const subjectRelations = parseSubjectRelations(
     content,
@@ -2068,6 +2103,9 @@ export function analyzeSave(
 
   return {
     game_date: gameDate,
+    ...(gameVersion ? { gameVersion } : {}),
+    stateIndustryAvailable: industryStates.length > 0,
+    rulingIdeologies,
     file_size_mb: sizeMb,
     parse_seconds: Math.round((performance.now() - t0) / 10) / 100,
     active_countries: activeCountries,

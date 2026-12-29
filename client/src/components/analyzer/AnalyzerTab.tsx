@@ -37,6 +37,7 @@ import { NavalLossesTab } from "./NavalLossesTab";
 import { ProductionTab } from "./ProductionTab";
 import { StockpileTab } from "./StockpileTab";
 import { EconomyTab } from "./EconomyTab";
+import { CampaignBriefing } from "./CampaignBriefing";
 import { CountryComparisonDashboard } from "./CountryComparisonDashboard";
 import { defaultComparisonPreferences } from "@/lib/country-comparison";
 import { LandForcesTab } from "./LandForcesTab";
@@ -121,11 +122,12 @@ function formatOverviewNumber(value: number | null | undefined): string {
 }
 
 type SortCol = keyof CountryStats;
-type AnalysisView = AnalysisSection | "economy" | "country-comparison";
+type AnalysisView = AnalysisSection | "economy" | "country-comparison" | "campaign-briefing";
 
 const ANALYZER_TABS = [
   ["overview", "analysis.sections.overview"],
   ["country-comparison", "countryComparison.tab"],
+  ["campaign-briefing", "briefing.title"],
   ["war-casualties", "analysis.sections.warCasualties"],
   ["naval-losses", "analysis.sections.navalLosses"],
   ["stockpile", "analysis.sections.stockpile"],
@@ -160,7 +162,9 @@ function AnalyzerViewContext({
       ? "economy"
       : view === "country-comparison"
         ? "countryComparison"
-        : `analysis.views.${ANALYZER_VIEW_KEY[view]}`;
+        : view === "campaign-briefing"
+          ? "briefing"
+          : `analysis.views.${ANALYZER_VIEW_KEY[view]}`;
   return (
     <section className="analyzer-view-context" ref={sectionRef}>
       <div>
@@ -586,7 +590,8 @@ export function AnalyzerTab({
   useEffect(() => {
     const hash = resultSource.analysisHash;
     // Local views outside the existing telemetry section allowlist emit no event.
-    if (readOnly || !result || !hash || analysisView === "economy" || analysisView === "country-comparison") return;
+    if (readOnly || !result || !hash || analysisView === "economy" ||
+        analysisView === "country-comparison" || analysisView === "campaign-briefing") return;
     void trackAnalysisEvent(
       "analysis_section_viewed",
       hash,
@@ -1438,7 +1443,9 @@ export function AnalyzerTab({
             countries={result.by_country}
             active={analysisView === "country-comparison"}
           />
-          {analysisView === "country-comparison" ? null : analysisView === "war-casualties" ? (
+          {analysisView === "country-comparison" ? null : analysisView === "campaign-briefing" ? (
+            <CampaignBriefing result={result} preferredCountryTag={resultSource.playerCountryTag} />
+          ) : analysisView === "war-casualties" ? (
             <WarCasualtiesTab countries={result.by_country} />
           ) : analysisView === "naval-losses" ? (
             <NavalLossesTab

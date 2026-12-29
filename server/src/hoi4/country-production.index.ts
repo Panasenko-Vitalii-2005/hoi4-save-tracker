@@ -12,6 +12,7 @@ export interface CountryProductionBlockEntry {
   fleetBlocks: readonly LocatedBlock[];
   unitsBlocks: readonly LocatedBlock[];
   theatresBlocks: readonly LocatedBlock[];
+  politicsBlock?: LocatedBlock;
 }
 
 export type CountryProductionIndex = readonly CountryProductionBlockEntry[];
@@ -51,6 +52,7 @@ export function buildCountryProductionIndex(
       const fleetBlocks: LocatedBlock[] = [];
       const unitsBlocks: LocatedBlock[] = [];
       const theatresBlocks: LocatedBlock[] = [];
+      let politicsBlock: LocatedBlock | undefined;
       for (const block of findDirectBlocks(
         saveText,
         countryBlock.bodyStart,
@@ -64,6 +66,8 @@ export function buildCountryProductionIndex(
           unitsBlocks.push(block);
         } else if (block.key === 'theatres') {
           theatresBlocks.push(block);
+        } else if (block.key === 'politics' && block.complete) {
+          politicsBlock ??= block;
         }
       }
 
@@ -74,6 +78,7 @@ export function buildCountryProductionIndex(
         fleetBlocks,
         unitsBlocks,
         theatresBlocks,
+        ...(politicsBlock ? { politicsBlock } : {}),
       });
     }
   }

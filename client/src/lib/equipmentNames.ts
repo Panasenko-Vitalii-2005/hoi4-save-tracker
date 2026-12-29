@@ -142,8 +142,15 @@ export function resolveEquipmentVariantDisplayName(
     : definition;
 }
 
+export function getKnownEquipmentDefinitionName(definition: string): string | undefined {
+  const key = definition.trim().toLowerCase();
+  return Object.hasOwn(EQUIPMENT_DISPLAY_NAMES, key)
+    ? EQUIPMENT_DISPLAY_NAMES[key]
+    : undefined;
+}
+
 export function formatEquipmentDefinition(definition: string): string {
-  const knownName = EQUIPMENT_DISPLAY_NAMES[definition.trim().toLowerCase()];
+  const knownName = getKnownEquipmentDefinitionName(definition);
   if (knownName) return knownName;
   const readable = definition.trim().replace(/_+/g, " ");
   if (!readable) return definition;

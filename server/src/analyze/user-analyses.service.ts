@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import type { AnalyzeResult } from '../hoi4/hoi4-parser';
+import { numericSaveGameVersion } from '../hoi4/save-comparison-context';
 import { normalizeAnalysisHash } from './analysis-hash';
 import {
   type AnalysisOwnership,
@@ -272,7 +273,12 @@ export class UserAnalysesService {
 
   async getResult(userId: string, hash: string): Promise<AnalyzeResult | null> {
     if (!(await this.ownership.hasOwnership(userId, hash))) return null;
-    return this.results.get(hash);
+    const stored = await this.results.getWithContext(hash);
+    if (!stored) return null;
+    const { result, comparisonContext } = stored;
+    if (result.gameVersion) return result;
+    const gameVersion = numericSaveGameVersion(comparisonContext.gameVersion);
+    return gameVersion ? { ...result, gameVersion } : result;
   }
 
   storageStatus(userId: string, fresh = false): Promise<AnalysisStorageStatus> {
