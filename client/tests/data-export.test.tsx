@@ -173,6 +173,10 @@ describe("data export", () => {
     expect(value).toMatchObject({
       exportType: "hoi4-save-analysis",
       formatVersion: 1,
+      metricDefinitions: {
+        effectiveDockyards: { label: "Assigned dockyards", unit: "dockyards" },
+        manpowerInField: { label: "Deployed land personnel by contributing country", unit: "people" },
+      },
       save: { gameDate: "1944.5.1", fileName: "autosave_100_temp.hoi4" },
       totals: { divisions: 3250, recordedNavalLosses: 1 },
     });
@@ -180,6 +184,7 @@ describe("data export", () => {
       countryTag: "GER",
       countryName: "Germany",
       effectiveMilitaryFactories: 286,
+      effectiveDockyards: 39,
       calculatedWarCasualties: 10_578_996,
     });
     const csv = singleSaveCsv(analyzed, { fileName: "autosave_100_temp.hoi4" });
@@ -197,6 +202,7 @@ describe("data export", () => {
       "2026-01-01T00:00:00.000Z",
     );
     expect(value.deltaSemantics).toBe("target-minus-base");
+    expect(value.metricDefinitions.effectiveDockyards.label).toBe("Assigned dockyards");
     expect(value.context.chronology).toBe("target_after_base");
     expect(value.countries[0].effectiveMilitaryFactories).toEqual({
       before: 280,
@@ -217,6 +223,7 @@ describe("data export", () => {
       "2026-01-01T00:00:00.000Z",
     );
     expect(value.values).toBe("raw-snapshot-values");
+    expect(value.metricDefinitions.countryDockyards?.label).toBe("Assigned dockyards");
     expect(value.snapshots).toHaveLength(2);
     expect(value.snapshots[0]).toMatchObject({
       snapshotSequence: 1,

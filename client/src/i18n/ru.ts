@@ -49,8 +49,8 @@ export const ru = {
     divisions: "Учтённые дивизии",
     aircraft: "Учтённые самолёты в авиакрыльях",
     ships: "Учтённые корабли в оперативных соединениях",
-    landDeployed: "Текущий личный состав учтённых дивизий (чел.)",
-    landContributors: "Учтённый личный состав сухопутных войск по стране происхождения (чел.)",
+    landDeployed: "Личный состав дивизий, учтённых за этой страной, включая иностранный (чел.)",
+    landContributors: "Личный состав, предоставленный этой страной во все учтённые дивизии (чел.)",
     landRequired: "Штатная численность учтённых дивизий (чел.)",
     landMissing: "Суммарная нехватка личного состава в дивизиях (чел.)",
     landStaffing: "Укомплектованность дивизий (текущий состав ÷ штат)",
@@ -63,10 +63,16 @@ export const ru = {
     production: "спрос производства",
     stockpileHeading: "Остатки национального склада со знаком (единицы оснащения)",
     moreStockpile_one: "Подробный режим показывает ещё {{count}} тип оснащения.",
+    moreStockpile_few: "В подробном режиме доступны ещё {{count}} типа оснащения.",
+    moreStockpile_many: "В подробном режиме доступны ещё {{count}} типов оснащения.",
     moreStockpile_other: "Дополнительные типы оснащения ({{count}}) доступны в подробном режиме.",
     otherStockpile_one: "Для {{count}} типа оснащения нет названия в каталоге.",
+    otherStockpile_few: "Для {{count}} типов оснащения нет названия в каталоге.",
+    otherStockpile_many: "Для {{count}} типов оснащения нет названия в каталоге.",
     otherStockpile_other: "Типы оснащения без названия в каталоге ({{count}}).",
     unresolvedStockpile_one: "Не удалось сопоставить {{count}} складскую запись с оснащением.",
+    unresolvedStockpile_few: "Не удалось сопоставить {{count}} складские записи с оснащением.",
+    unresolvedStockpile_many: "Не удалось сопоставить {{count}} складских записей с оснащением.",
     unresolvedStockpile_other: "Несопоставленные складские записи ({{count}}).",
   },
   countryComparison: {
@@ -532,4 +538,6 @@ export const ru = {
     metrics: { divisions: "Дивизии", manpowerInField: "Личный состав в войсках", aircraft: "Самолёты", ships: "Корабли", activeCountries: "Активные страны", militaryFactories: "Военные заводы (оценка)", civilianFactories: "Гражданские фабрики (оценка)", dockyards: "Задействованные верфи", calculatedCasualties: "Расчётные потери", stockpileBalance: "Остаток на складе", activeFactories: "Активные производственные мощности", currentItemsPerDay: "Темп по данным сохранения в день" },
     presets: { military: "Рост вооружённых сил", industry: "Рост промышленности", world: "Обзор мира", economy: "Обзор экономики" },
   },
-} satisfies TranslationResources;
+} satisfies TranslationResources & {
+  briefing: Record<`${"moreStockpile" | "otherStockpile" | "unresolvedStockpile"}_${"few" | "many"}`, string>;
+};

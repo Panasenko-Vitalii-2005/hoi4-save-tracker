@@ -19,10 +19,10 @@ vi.mock("react-plotly.js", () => ({
   default: ({ data }: { data: unknown }) => <div data-traces={JSON.stringify(data)} />,
 }));
 
-function analyzeFixture(): AnalyzeResult {
+function analyzeFixture(content = CAMPAIGN_BRIEFING_SAVE): AnalyzeResult {
   const directory = mkdtempSync(join(tmpdir(), "hoi4-briefing-"));
   const file = join(directory, "private-fixture.hoi4");
-  writeFileSync(file, CAMPAIGN_BRIEFING_SAVE);
+  writeFileSync(file, content);
   try {
     return analyzeSave(file, { validateInput: true });
   } finally {
@@ -69,7 +69,8 @@ describe("Campaign Briefing from an analyzed save", () => {
 
       ## Manpower
 
-      - Current personnel in recorded divisions (people) — 8,000
+      - Personnel in divisions listed under this country, from all contributors (people) — 8,000
+      - Personnel contributed by this country across recorded divisions (people) — 8,000
 
       ## Political situation
 
@@ -84,7 +85,7 @@ describe("Campaign Briefing from an analyzed save", () => {
 
       ### Signed national stockpile balances (equipment units)
 
-      - Infantry Equipment I — 4,250.125
+      - Infantry Equipment I — ≈4,250.13
       - Basic Light Tank — 30
       - Early Truck — 20
       - Support Equipment — -12.5
@@ -122,7 +123,8 @@ describe("Campaign Briefing from an analyzed save", () => {
     const english = renderBriefing(result, "ENG", "detailed").markdown;
     expect(english).toContain("Military factories in owned states (building levels) — 0");
     expect(english).not.toContain("Assigned dockyards");
-    expect(english).toContain("Current personnel in recorded divisions (people) — 0");
+    expect(english).toContain("Personnel in divisions listed under this country, from all contributors (people) — 0");
+    expect(english).not.toContain("Personnel contributed by this country");
     expect(english).toContain("Division staffing (current ÷ required) — 0%");
     expect(english).not.toContain("Aircraft counted");
     expect(english).not.toContain("Ships counted");
@@ -138,7 +140,8 @@ describe("Campaign Briefing from an analyzed save", () => {
       stockpileSummaries: [],
     };
     const briefing = renderBriefing(legacy, "GER", "detailed");
-    expect(briefing.markdown).toContain("Recorded deployed land manpower by contributor (people) — 8,000");
+    expect(briefing.markdown).toContain("Personnel contributed by this country across recorded divisions (people) — 8,000");
+    expect(briefing.markdown).not.toContain("Personnel in divisions listed under this country");
     expect(briefing.markdown).not.toContain("Required personnel");
     expect(briefing.markdown).not.toContain("Game date");
     expect(briefing.markdown).not.toContain("Game version");
@@ -147,8 +150,48 @@ describe("Campaign Briefing from an analyzed save", () => {
     const germany = partial.divisionSummaries.find(({ countryTag }) => countryTag === "GER")!;
     germany.divisions[0].requiredManpower = null;
     germany.divisions[0].missingManpower = null;
-    expect(renderBriefing(partial, "GER", "detailed").markdown).toContain("Current personnel in recorded divisions (people) — 8,000");
+    expect(renderBriefing(partial, "GER", "detailed").markdown).toContain("Personnel in divisions listed under this country, from all contributors (people) — 8,000");
     expect(renderBriefing(partial, "GER", "detailed").markdown).not.toContain("staffing");
+  });
+
+  test("shows personnel by division country and by contributing tag independently", () => {
+    const crossCountry = analyzeFixture(CAMPAIGN_BRIEFING_SAVE
+      .replace('tag="GER" value=8000', 'tag="ENG" value=8000')
+      .replace('tag="ENG" value=0', 'tag="GER" value=500'));
+    expect(crossCountry.by_country.find(({ tag }) => tag === "GER")?.manpowerInField).toBe(500);
+    expect(crossCountry.divisionSummaries.find(({ countryTag }) => countryTag === "GER")?.currentManpowerTotal).toBe(8000);
+    for (const mode of ["compact", "detailed"] as const) {
+      const { markdown } = renderBriefing(crossCountry, "GER", mode, ["manpower"]);
+      expect(markdown).toContain("Personnel in divisions listed under this country, from all contributors (people) — 8,000");
+      expect(markdown).toContain("Personnel contributed by this country across recorded divisions (people) — 500");
+    }
+  });
+
+  test.each(["compact", "detailed"] as const)("formats decimals and stockpile notes in EN and RU in %s", (mode) => {
+    const snapshot = extractBriefingSnapshot(result, "GER")!;
+    snapshot.stockpile.entries = [
+      { name: "Infantry Equipment I", amount: 52734.9968 },
+      { name: "Support Equipment", amount: -894.9369200000001 },
+      { name: "Early Truck", amount: 107.89184 },
+      { name: "Civilian Train", amount: -0.00073 },
+      { name: "Towed Artillery", amount: 0 },
+      { name: "Truck", amount: 1 },
+      { name: "Basic Light Tank", amount: 2 },
+    ];
+    snapshot.stockpile.otherDefinitions = 2;
+    snapshot.stockpile.unresolvedEntries = 5;
+    snapshot.resources[0].balance = 1.24e-8;
+    const options = { mode, sections: ["resources"] } as const;
+    const english = formatCampaignBriefing(snapshot, options, i18n.getFixedT("en"), "en-US").markdown;
+    const russian = formatCampaignBriefing(snapshot, options, i18n.getFixedT("ru"), "ru-RU").markdown.replace(/[\u00a0\u202f]/g, " ");
+    for (const value of ["≈52,735", "≈-894.94", "≈107.89", "-0.00073", "≈1.2E-8"]) expect(english).toContain(value);
+    for (const value of ["≈52 735", "≈-894,94", "≈107,89", "-0,00073", "≈1,2E-8"]) expect(russian).toContain(value);
+    expect(russian).toContain("Towed Artillery — 0");
+    expect(russian).toContain("Для 2 типов оснащения нет названия в каталоге.");
+    expect(russian).toContain("Не удалось сопоставить 5 складских записей с оснащением.");
+    expect(russian).not.toContain("no catalog display name");
+    expect(russian.includes("В подробном режиме доступны ещё 2 типа оснащения.")).toBe(mode === "compact");
+    expect(snapshot.stockpile.entries[1].amount).toBe(-894.9369200000001);
   });
 
   test("exports catalog labels and validated scalars without save text or internal metadata", () => {

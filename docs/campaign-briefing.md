@@ -16,16 +16,29 @@ Compact shows core counts, the same factory estimates and dockyard assignments a
 | Dockyard assignments | `by_country.dockyardAssignments` | Saved slots assigned to production and refit, or used for repair | Combined count with both components known. Detailed shows each known component |
 | Divisions | `divisionSummaries[].divisionCount`, with `by_country.divisions` as fallback | Recorded divisions in that country scope | Structured count when present, otherwise the positive legacy count |
 | Aircraft and ships | `by_country.{aircraft,ships}` | Aircraft counted in serialized air wings and ships counted in task forces | Positive counts. Legacy zeroes lack coverage information |
-| Deployed land personnel | `divisionSummaries[].currentManpowerTotal`, with `by_country.manpowerInField` as fallback | People in the recorded divisions when every current value is known. The fallback reports recorded manpower by contributing country | Structured values preserve true zeroes. The contributor fallback requires a positive count |
+| Personnel in divisions listed under this country | `divisionSummaries[].currentManpowerTotal` | People in divisions under `countries.<tag>.units`, including personnel contributed by other countries | Shown when all recorded divisions for the tag have a current value. A confirmed zero is preserved |
+| Personnel contributed by this country | `by_country.manpowerInField` | People credited to this tag in `army_manpower_value.value.tag` across recorded divisions. This is the `manpowerInField` value in the analysis JSON export | Shown independently when positive. The legacy aggregate uses zero for missing contributors, so its zero is ambiguous |
 | Required personnel, staffing and shortfalls | `divisionSummaries[].{requiredManpowerTotal,currentManpowerTotal,missingManpowerTotal}` | People required, current ÷ required as a percentage, and sum of shortages across individual divisions | Detailed, with complete coverage for each value. Staffing requires positive total need. Rounded percentages carry `≈` |
 | Ruling ideology group | Direct `countries.<tag>.politics.ruling_party` in the existing structural country index | Recognized base-game ideology group | For new analyses with a recognized value |
 | Resource balance | `economy.countrySummaries[].resources[].serializedBalance` | Signed balance in saved resource units for aluminium, rubber, tungsten, steel, chromium and coal | Present values, including zero |
 | Resource ledger contributions | `serializedAvailableBeforeDemand`, `serializedProjectDemand`, `serializedProductionDemand` | Saved availability and demand in resource units | Detailed, independently for each present field |
 | National stockpile | `stockpileSummaries[].definitions[].amount`, with app catalog labels | Signed equipment units by definition, including fractional values | Present finite amounts. Unnamed types and unresolved entries contribute counts of omitted records |
 
+Markdown uses the current interface locale for punctuation and number grouping. Most values use up to two decimal places. Values smaller than `0.01` use significant digits so nonzero balances remain visible. Very small numbers use scientific notation. `≈` identifies meaningful display rounding. The stored values, sorting and calculations retain their original precision.
+
+### Personnel attribution on the Soviet control save
+
+The division summary groups by the enclosing country block and reads the first direct `army_manpower_value.value` record per parsed division. The JSON aggregate scans the recorded manpower entries by contributor tag across countries. On the control save, the whole difference for each country is accounted for by divisions with a foreign `expeditionary_owner` matching their manpower contributor tag.
+
+| Country | Personnel in its listed divisions | JSON `manpowerInField` | Foreign contributors to its listed divisions |
+| --- | ---: | ---: | --- |
+| GER | 2,609,035 | 2,600,035 | SLO 9,000 in 1 division |
+| SOV | 3,868,455 | 3,492,540 | SIK 194,480 in 19 divisions, MON 6,000 in 2, FIN 175,435 in 15 |
+| SWI | 194,800 | 194,800 | None recorded |
+
 ## Data requiring more coverage
 
-- The saved version number has no accompanying validated list of active mods in the analysis result. Country and equipment names come from the existing app catalog.
+- The saved version number has no accompanying validated list of active mods in the analysis result. The bundled country and equipment definition catalogs are English. Russian UI and Markdown use those catalog names where a Russian name is unavailable.
 - Stability, war support, free manpower, national mobilization potential and national fuel require validated country-level save fields and unit semantics. The existing division fuel values describe individual divisions.
 - The result has no current-war roster, faction membership or authoritative list of allies and enemies. Bilateral casualties describe recorded war relations and do not establish current participation.
 - A negative resource or stockpile balance is reported as a signed saved value. Runtime industrial shortages, replenishment needs and equipment production or consumption require independently validated metrics.

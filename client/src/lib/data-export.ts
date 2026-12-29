@@ -44,6 +44,12 @@ const SINGLE_COUNTRY_COLUMNS = [
   "calculatedWarCasualties",
 ] as const;
 
+const ASSIGNED_DOCKYARDS_DEFINITION = {
+  label: "Assigned dockyards",
+  unit: "dockyards",
+  description: "Saved dockyard assignments for naval production, refit and repair.",
+} as const;
+
 const COMPARISON_METRICS = [
   "effectiveMilitaryFactories",
   "effectiveCivilianFactories",
@@ -180,6 +186,14 @@ export function buildSingleSaveExport(
     exportType: "hoi4-save-analysis",
     formatVersion: EXPORT_FORMAT_VERSION,
     generatedAt,
+    metricDefinitions: {
+      effectiveDockyards: ASSIGNED_DOCKYARDS_DEFINITION,
+      manpowerInField: {
+        label: "Deployed land personnel by contributing country",
+        unit: "people",
+        description: "Personnel attributed to the contributing tag across recorded divisions.",
+      },
+    },
     save: {
       fileName: context.fileName ?? null,
       analysisHash: context.analysisHash ?? null,
@@ -225,6 +239,7 @@ export function buildComparisonExport(
     exportType: "hoi4-save-comparison",
     formatVersion: EXPORT_FORMAT_VERSION,
     generatedAt,
+    metricDefinitions: { effectiveDockyards: ASSIGNED_DOCKYARDS_DEFINITION },
     base: {
       analysisHash: data.baseHash,
       fileName: context.baseName,
@@ -339,6 +354,10 @@ export function buildCampaignExport(
     exportType: "hoi4-campaign-trends",
     formatVersion: EXPORT_FORMAT_VERSION,
     generatedAt,
+    metricDefinitions: {
+      globalDockyards: ASSIGNED_DOCKYARDS_DEFINITION,
+      ...(context.scope === "country" ? { countryDockyards: ASSIGNED_DOCKYARDS_DEFINITION } : {}),
+    },
     campaign: {
       campaignId: campaign.campaignId,
       relationship: campaign.relationship,

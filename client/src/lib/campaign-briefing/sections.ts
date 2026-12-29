@@ -89,9 +89,8 @@ export function buildBriefingSections(
       ...fact(t("briefing.ships"), military.ships),
     ] }],
     manpower: [{ facts: [
-      ...(current === null
-        ? fact(t("briefing.landContributors"), manpower.recordedByContributor)
-        : fact(t("briefing.landDeployed"), current)),
+      ...fact(t("briefing.landDeployed"), current),
+      ...fact(t("briefing.landContributors"), manpower.recordedByContributor),
       ...(detailed ? [
         ...fact(t("briefing.landRequired"), required),
         ...fact(t("briefing.landMissing"), missing),
