@@ -492,18 +492,35 @@ is not sufficient recovery evidence. SIGKILL/host loss can release OS locks, but
 does not clear the fsynced fence. A terminated Docker client does not prove the
 daemon has completed or cancelled its request.
 
-There is intentionally no automatic fence-clear/recovery command. Obtain separate
-recovery approval; establish that no original supervisor/plugin or daemon action
+There is no general-purpose fence-clear command. Obtain separate recovery
+approval; establish that no original supervisor/plugin or daemon action
 is still mutating this project, hold both original locks, preserve the receipt and
 fence, and independently inspect image/container/configuration/infrastructure
 identities. Only after reconciliation may the operator archive the fence and
 prepare an approved recovery checkpoint. Do not merely delete it and retry an old
 approval token. A stale receipt still cannot adopt an unrelated replacement.
 
-Known completed child failures retain scoped verified rollback. Fences are removed
-only after a successfully verified activation/rollback and durable final receipt.
+Known completed child failures retain scoped verified rollback. Routine activation
+and rollback remove only their own fence after persisting a verified final receipt.
 The supervisor and Linux FD/process-group behavior require separate Phase 2B
 disposable Linux CLI acceptance. Local mock tests are not production readiness.
+
+If a completed single-service Compose 5.5.1 attempt creates a container whose
+full fingerprint is rejected, the active invocation can still roll it back.
+The verifier separately records `scopedAttempts` after checking the previous
+and new IDs, intended image, exact ordered Compose files, creator version and
+hash, rendered dependency graph, runtime model and protected infrastructure.
+The rejected ID is never written to `currentIds` or `currentRecords`. Only
+that invocation can use the evidence to replace the rejected container during
+rollback, after rechecking it. A missing or changed proof, an uncertain Docker
+result, an independent runtime-policy violation, or protected drift leaves the
+fence in place. The restored container must pass the full baseline verification.
+
+Runtime equality treats `null` and `[]` as two representations of zero
+container overrides for `HostConfig.Dns`, `DnsOptions` and `DnsSearch`. Moby's
+resolver setup tests whether each list contains entries. Missing fields, nonempty
+lists and their order remain distinct. Manifest hashes and raw receipt records
+retain their original format, including the original DNS representation.
 
 ### Recovery of a mixed backend/frontend release
 
@@ -541,6 +558,42 @@ recreation. Uncertain execution or drift stops recovery. An existing recovery
 journal blocks replay. Preserve the original fence and receipt in all cases.
 The original fence still blocks ordinary release commands after recovery
 and requires its own later operator reconciliation.
+
+### Finalization of a deployed pair after a legacy DNS fingerprint failure
+
+Use this only for a scoped Compose release where both target containers are
+already healthy, the legacy verifier registered the backend, and the receipt
+records a frontend `ATTEMPT_RUNTIME_FINGERPRINT_DRIFT` followed by
+`BASELINE_RUNTIME_DEPENDENCIES`. The matching fence must be `indeterminate`.
+The verifier independently confirms that the recorded frontend differences
+were confined to equivalent empty DNS lists without Compose DNS overrides.
+
+Use the same verified Linux toolchain, Docker context and operator environment
+as for recovery. Prepare one protected evidence file with `schemaVersion: 1`, the canonical
+`manifestSha256`, raw `receiptSha256` and `fenceSha256`, exact current
+`containerRecord` values as `containers.backend` and `containers.frontend`,
+and a `settledEvidence` reference to the operator's review of Docker completion.
+The tool keeps credentials, DNS values and user records out of its output.
+
+```bash
+node server/scripts/finalize-deployed-release.cjs plan MANIFEST EVIDENCE
+# After separate approval of the FINALIZATION_PLAN token:
+node server/scripts/finalize-deployed-release.cjs execute MANIFEST EVIDENCE --approve FINALIZATION_TOKEN
+node server/scripts/verify-release-plan.cjs plan MANIFEST
+```
+
+The plan is read-only. Execute takes the original deployment and history locks,
+revalidates the exact containers and all protected inputs, and takes two matching
+live retention audits using read-only file access and a PostgreSQL read-only
+transaction. These audits check the current data and do not compare it to an old
+checkpoint. On success it preserves the original receipt bytes, writes a
+separate finalization witness and publishes the active receipt atomically. The
+last transition archives the original fence by rename on the same filesystem.
+No container recreation occurs. Use the consolidated verifier for subsequent
+plans; the active release should have no pending changes. Check public health,
+readiness and FeedGuard where present. If publication stops partway, preserve
+all evidence and review the live active-state files and archive before taking
+further action. An existing archive blocks replay.
 
 Normal release rollback **retains Trusted Proxy hardening**. The separate proxy
 removal procedure is not an application rollback. Edge is never recreated by this

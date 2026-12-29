@@ -167,10 +167,10 @@ function createExecutor(m, incident, window, options = {}) {
         if (stopped && c.State.Status === 'created' && c.HostConfig.OomKillDisable === false &&
             initial.HostConfig.OomKillDisable === null)
           comparable.HostConfig.OomKillDisable = null;
-        const fingerprint = v.baselineRuntimeFingerprint(m, 'backend', comparable);
-        if (fingerprint !== expectedRuntime) {
+        if (!v.matchesBaselineRuntimeFingerprint(m, 'backend', comparable, expectedRuntime)) {
           const fields = v.runtimeFingerprintDifferences(m, 'backend', initial, comparable);
-          journal.runtimeRefusal = {id: c.Id, fields, observed: fingerprint, expected: expectedRuntime};
+          journal.runtimeRefusal = {id: c.Id, fields,
+            observed: v.baselineRuntimeFingerprint(m, 'backend', comparable), expected: expectedRuntime};
           persist();
           throw new v.ReleaseError('INDEPENDENT_RUNTIME_FINGERPRINT_DRIFT');
         }
@@ -292,8 +292,8 @@ function main(argv) {
   const incident = JSON.parse(v.readProtected(evidence, true));
   const tool = createExecutor(m, incident, window);
   if (command === 'plan') {
-    const {snapshot, ...report} = tool.plan();
-    console.log(JSON.stringify(report));
+    const {outcome, releaseId, services, approvalToken} = tool.plan();
+    console.log(JSON.stringify({outcome, releaseId, services, approvalToken}));
     return;
   }
   const result = tool.execute(approval);

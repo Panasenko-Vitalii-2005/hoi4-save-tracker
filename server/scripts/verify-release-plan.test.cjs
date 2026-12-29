@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { fixture, id, image } = require('./release-test-fixture.cjs');
+const {createFinalizer} = require('./finalize-deployed-release.cjs');
 const {
   validateManifest,
   createTool,
@@ -12,6 +13,8 @@ const {
   sanitizedEnvironment,
   hash,
   containerRecord,
+  baselineRuntimeFingerprint,
+  matchesBaselineRuntimeFingerprint,
   fencePath,
   feedGuardRecord,
 } = require('./verify-release-plan.cjs');
@@ -68,7 +71,7 @@ function scopedComposeFixture(t) {
   };
   let cliVersion = '5.5.1';
   f.setComposeVersion = (version) => { cliVersion = version; };
-  f.tool = createTool({
+  f.toolOptions = {
     locks: (_m, operation) => operation(),
     docker: (m, args, timeout, input) => {
       if (args[0] === 'ps' && args.includes('label=com.docker.compose.service=backend') &&
@@ -83,8 +86,13 @@ function scopedComposeFixture(t) {
       }
       try {
         const result = f.docker(m, args, timeout, input);
-        if (args.includes('up') && args.at(-1) === 'backend' && f.faults.unexpectedBackendAnnotations)
-          f.containers.backend.HostConfig.Annotations = {opaque: 'fixture-private-value'};
+        if (args.includes('up')) {
+          const name = args.at(-1);
+          const c = f.containers[name];
+          c.Config.Labels['com.docker.compose.project.config_files'] = args
+            .flatMap((arg, index) => arg === '-f' ? [args[index + 1]] : []).join(',');
+          f.faults.afterScopedUp?.(name, c, c.Image === m.images[name].imageId);
+        }
         return args[0] === 'compose' && args[1] === 'version' ? cliVersion : result;
       } catch (error) {
         if (args.includes('up') && !(error instanceof ReleaseError))
@@ -97,7 +105,8 @@ function scopedComposeFixture(t) {
       daemon: { ID: m.docker.daemonId, OSType: 'linux', Architecture: 'amd64', Driver: 'overlay2', DriverStatus: [] },
       image: { Id: imageId, Os: 'linux', Architecture: 'amd64' },
     }),
-  });
+  };
+  f.tool = createTool(f.toolOptions);
   return f;
 }
 
@@ -149,20 +158,173 @@ test('a scoped release container without its recorded identity fails closed', (t
   assert.equal(upCalls(f).length, 2);
 });
 
-test('failed attempted-container fingerprint identifies fields and keeps configuration values out of the receipt', (t) => {
+const DNS_FIELDS = ['Dns', 'DnsOptions', 'DnsSearch'];
+function setDns(container, value) {
+  for (const key of DNS_FIELDS) container.HostConfig[key] = value;
+}
+
+test('activation accepts equivalent empty DNS fields and records the exact live configuration', (t) => {
   const f = scopedComposeFixture(t), m = f.manifest;
-  f.faults.unexpectedBackendAnnotations = true;
-  assert.throws(() => f.tool.activate(m, f.tool.plan(m).token), {
-    message: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED',
+  setDns(f.containers.frontend, []);
+  m.baselineContainers.frontend = containerRecord(f.containers.frontend);
+  f.faults.afterScopedUp = (name, c, candidate) => {
+    if (name === 'frontend') setDns(c, candidate ? null : []);
+  };
+  assert.equal(f.tool.activate(m, f.tool.plan(m).token).outcome, 'ACTIVATED');
+  const active = f.tool.plan(m);
+  assert.deepEqual(active.changes, []);
+  const frontend = containerRecord(f.containers.frontend);
+  assert.deepEqual(active.receipt.currentRecords.frontend, frontend);
+  assert.notEqual(frontend.configurationSha256, m.baselineContainers.frontend.configurationSha256);
+  assert.equal(f.tool.rollback(m).outcome, 'ROLLED_BACK');
+});
+
+for (const name of ['backend', 'frontend']) {
+  test(`a verified scoped ${name} rejected on fingerprint can be replaced during rollback`, (t) => {
+    const f = scopedComposeFixture(t), m = f.manifest;
+    let failedId;
+    f.faults.afterScopedUp = (service, c, candidate) => {
+      if (service !== name) return;
+      if (candidate) {
+        c.HostConfig.Annotations = {opaque: 'fixture-private-value'};
+        failedId = c.Id;
+      } else delete c.HostConfig.Annotations;
+    };
+    const rolled = f.tool.activate(m, f.tool.plan(m).token);
+    assert.equal(rolled.outcome, 'ROLLED_BACK');
+    assert.equal(rolled.activationFailed, true);
+    const raw = fs.readFileSync(path.join(m.stateDirectory, `${m.releaseId}.json`), 'utf8');
+    const receipt = JSON.parse(raw);
+    assert.equal(receipt.activationFailure, 'ATTEMPT_RUNTIME_FINGERPRINT_DRIFT');
+    assert.equal(receipt.rollbackFailure, undefined);
+    assert.deepEqual(receipt.runtimeFingerprintFailure.fields, ['host.Annotations']);
+    assert.equal(receipt.scopedAttempts[name].record.id, failedId);
+    assert.equal(receipt.scopedAttempts[name].dependsOnSha256, hash(f.before.services[name].depends_on));
+    assert.notEqual(receipt.currentIds[name], failedId);
+    assert.deepEqual(receipt.currentRecords[name], containerRecord(f.containers[name]));
+    assert.ok(!raw.includes('fixture-private-value'));
+    assert.equal(fs.existsSync(fencePath(m)), false);
+    assert.deepEqual(upCalls(f).map((args) => args.at(-1)),
+      name === 'backend' ? ['backend', 'backend'] : ['backend', 'frontend', 'frontend', 'backend']);
   });
-  const raw = fs.readFileSync(path.join(m.stateDirectory, `${m.releaseId}.json`), 'utf8');
-  const receipt = JSON.parse(raw);
+}
+
+test('unverifiable scoped provenance keeps the fence and prohibits automatic rollback', (t) => {
+  const f = scopedComposeFixture(t), m = f.manifest;
+  f.faults.afterScopedUp = (name, c) => {
+    c.HostConfig.Annotations = {unexpected: true};
+    c.Config.Labels['com.docker.compose.project.config_files'] = 'outside-verified-inputs';
+  };
+  assert.throws(() => f.tool.activate(m, f.tool.plan(m).token), {code: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED'});
+  const receipt = JSON.parse(fs.readFileSync(path.join(m.stateDirectory, `${m.releaseId}.json`)));
   assert.equal(receipt.activationFailure, 'ATTEMPT_RUNTIME_FINGERPRINT_DRIFT');
-  assert.equal(receipt.rollbackFailure, 'BASELINE_RUNTIME_DEPENDENCIES');
-  assert.deepEqual(receipt.runtimeFingerprintFailure.fields, ['host.Annotations']);
+  assert.equal(receipt.scopedAttemptFailure, 'ATTEMPT_PROVENANCE_DRIFT');
+  assert.equal(receipt.scopedAttempts, undefined);
+  assert.deepEqual(upCalls(f).map((args) => args.at(-1)), ['backend']);
+  assert.equal(JSON.parse(fs.readFileSync(fencePath(m))).state, 'indeterminate');
+});
+
+test('a proven scoped attempt is rechecked before rollback and rejected after runtime drift', (t) => {
+  const f = scopedComposeFixture(t), m = f.manifest;
+  const file = path.join(m.stateDirectory, `${m.releaseId}.json`);
+  f.faults.afterScopedUp = (_name, c) => { c.HostConfig.Annotations = {attempted: true}; };
+  const tool = createTool({...f.toolOptions, docker(...args) {
+    if (args[1][0] === 'context' && fs.existsSync(file) &&
+        JSON.parse(fs.readFileSync(file)).scopedAttempts?.backend) {
+      f.containers.backend.HostConfig.Annotations = {changedAfterProof: true};
+    }
+    return f.toolOptions.docker(...args);
+  }});
+  assert.throws(() => tool.activate(m, tool.plan(m).token), {code: 'ROLLBACK_BLOCKED_MANUAL_RECOVERY_REQUIRED'});
+  const receipt = JSON.parse(fs.readFileSync(file));
+  assert.equal(receipt.activationFailure, 'ATTEMPT_RUNTIME_FINGERPRINT_DRIFT');
+  assert.equal(receipt.rollbackFailure, 'ATTEMPT_PROVENANCE_DRIFT');
   assert.equal(receipt.currentIds.backend, m.baselineContainers.backend.id);
-  assert.equal(receipt.currentRecords.backend, undefined);
-  assert.ok(!raw.includes('fixture-private-value'));
+  assert.deepEqual(upCalls(f).map((args) => args.at(-1)), ['backend']);
+  assert.equal(JSON.parse(fs.readFileSync(fencePath(m))).state, 'indeterminate');
+});
+
+test('DNS equivalence preserves nonempty lists, list order and absent properties', (t) => {
+  const f = scopedComposeFixture(t), m = f.manifest;
+  const c = f.containers.frontend;
+  setDns(c, null);
+  c.HostConfig.DnsSearch = ['first.test', 'second.test'];
+  const expected = baselineRuntimeFingerprint(m, 'frontend', c);
+  c.HostConfig.Dns = [];
+  assert.equal(matchesBaselineRuntimeFingerprint(m, 'frontend', c, expected), true);
+  c.HostConfig.DnsSearch.reverse();
+  assert.equal(matchesBaselineRuntimeFingerprint(m, 'frontend', c, expected), false);
+  c.HostConfig.DnsSearch.reverse();
+  delete c.HostConfig.Dns;
+  assert.equal(matchesBaselineRuntimeFingerprint(m, 'frontend', c, expected), false);
+});
+
+function historicalDnsIncident(t) {
+  const f = scopedComposeFixture(t), m = f.manifest;
+  setDns(f.containers.frontend, []);
+  m.baselineContainers.frontend = containerRecord(f.containers.frontend);
+  f.faults.afterScopedUp = (name, c) => { if (name === 'frontend') setDns(c, null); };
+  assert.equal(f.tool.activate(m, f.tool.plan(m).token).outcome, 'ACTIVATED');
+  const file = path.join(m.stateDirectory, `${m.releaseId}.json`);
+  const receipt = JSON.parse(fs.readFileSync(file));
+  // Model the old verifier's incident at the exact persistence boundary.
+  receipt.status = 'rollback-failed';
+  receipt.activationFailure = 'ATTEMPT_RUNTIME_FINGERPRINT_DRIFT';
+  receipt.rollbackFailure = 'BASELINE_RUNTIME_DEPENDENCIES';
+  receipt.runtimeFingerprintFailure = {service: 'frontend', containerId: f.containers.frontend.Id,
+    expected: m.baselineContainers.frontend.configurationSha256,
+    observed: baselineRuntimeFingerprint(m, 'frontend', f.containers.frontend),
+    fields: DNS_FIELDS.map((key) => `host.${key}`)};
+  receipt.currentIds.frontend = m.baselineContainers.frontend.id;
+  delete receipt.currentRecords.frontend;
+  const originalReceipt = Buffer.from(JSON.stringify(receipt) + '\n');
+  const originalFence = Buffer.from(JSON.stringify({state: 'indeterminate', releaseId: m.releaseId,
+    manifestSha256: hash(m), token: '12345678-1234-1234-1234-123456789012'}) + '\n');
+  fs.writeFileSync(file, originalReceipt);
+  fs.writeFileSync(fencePath(m), originalFence, {mode: 0o600});
+  const evidence = {schemaVersion: 1, manifestSha256: hash(m), receiptSha256: hash(originalReceipt),
+    fenceSha256: hash(originalFence), settledEvidence: 'fixture/confirmed-settled',
+    containers: {backend: containerRecord(f.containers.backend), frontend: containerRecord(f.containers.frontend)}};
+  const preserved = () => {
+    assert.deepEqual(fs.readFileSync(file), originalReceipt);
+    assert.deepEqual(fs.readFileSync(fencePath(m)), originalFence);
+    assert.equal(upCalls(f).length, 2);
+  };
+  const executor = (audit = () => ({artifactCount: 1})) => createFinalizer(m, evidence,
+    {...f.toolOptions, verifySettled() {}, audit});
+  return {f, m, file, evidence, executor, preserved, originalReceipt, originalFence};
+}
+
+test('fenced legacy DNS incident can be finalized under approval without Docker mutation', (t) => {
+  const {f, m, executor, preserved, originalReceipt, originalFence} = historicalDnsIncident(t);
+  const tool = executor();
+  const plan = tool.plan();
+  assert.equal(plan.outcome, 'FINALIZATION_PLAN');
+  assert.throws(() => tool.execute(id('different-finalization-approval')), {code: 'FINALIZATION_APPROVAL_MISMATCH'});
+  preserved();
+  assert.equal(tool.execute(plan.approvalToken).outcome, 'FINALIZED');
+  const archive = path.join(path.dirname(m.stateDirectory), 'incident-archive', `${m.releaseId}-finalized`);
+  assert.deepEqual(fs.readFileSync(path.join(archive, 'original-receipt.json')), originalReceipt);
+  assert.deepEqual(fs.readFileSync(path.join(archive, 'original-operation-fence.json')), originalFence);
+  assert.equal(fs.existsSync(fencePath(m)), false);
+  const active = f.tool.plan(m);
+  assert.deepEqual(active.changes, []);
+  assert.equal(active.receipt.status, 'active');
+  assert.equal(upCalls(f).length, 2);
+});
+
+test('legacy finalization rejects protected drift and changing data without changing receipt or fence', (t) => {
+  const {f, executor, preserved} = historicalDnsIncident(t);
+  const tool = executor();
+  const original = f.containers.postgres.State.StartedAt;
+  f.containers.postgres.State.StartedAt = 'unexpected-restart';
+  assert.throws(() => tool.plan(), {code: 'PROTECTED_CONTAINER_DRIFT'});
+  f.containers.postgres.State.StartedAt = original;
+  const plan = tool.plan();
+  let auditCount = 0;
+  assert.throws(() => executor(() => ({artifactCount: ++auditCount})).execute(plan.approvalToken),
+    {code: 'FINALIZATION_DATA_CHANGED'});
+  preserved();
 });
 
 function mixedRecoveryFixture(t) {
@@ -217,6 +379,22 @@ test('attributable frontend failure rolls back frontend then the already adopted
     assert.equal(f.containers[name].Image, m.images[name].previousImageId);
   assert.deepEqual(upCalls(f).map(c => c.at(-1)), ['backend','frontend','frontend','backend']);
   assert.equal(f.recoveryJournal().status, 'rolled-back');
+  f.preserved();
+});
+
+test('mixed recovery rolls back a frontend whose runtime fingerprint was rejected', (t) => {
+  const f = mixedRecoveryFixture(t), m = f.manifest;
+  f.faults.afterScopedUp = (name, c, candidate) => {
+    if (name !== 'frontend') return;
+    if (candidate) c.HostConfig.Annotations = {unexpected: true};
+    else delete c.HostConfig.Annotations;
+  };
+  const result = f.tool.recover(m, f.incident, f.tool.planRecovery(m, f.incident).token);
+  assert.equal(result.outcome, 'RECOVERY_ROLLED_BACK');
+  assert.deepEqual(result.services, ['frontend', 'backend']);
+  const journal = f.recoveryJournal();
+  assert.equal(journal.recoveryFailure, 'ATTEMPT_RUNTIME_FINGERPRINT_DRIFT');
+  assert.equal(journal.scopedAttempts.frontend.side, 'candidate');
   f.preserved();
 });
 

@@ -4,6 +4,7 @@
 /docs/release-phase-2b-linux-acceptance.md text eol=lf
 /deploy/private-alpha/deploy-release.sh text eol=lf
 /server/scripts/release-compose-compatibility.cjs text eol=lf
+/server/scripts/finalize-deployed-release.cjs text eol=lf
 /server/scripts/release-docker-process.cjs text eol=lf
 /server/scripts/release-image-identity.cjs text eol=lf
 /server/scripts/release-image-identity.test.cjs text eol=lf

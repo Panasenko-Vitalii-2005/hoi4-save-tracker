@@ -611,6 +611,28 @@ function baselineRuntimeContainer(m, name, container) {
 function baselineRuntimeFingerprint(m, name, container) {
   return containerFingerprint(baselineRuntimeContainer(m, name, container));
 }
+const EMPTY_DNS_FIELDS = ['Dns', 'DnsOptions', 'DnsSearch'];
+const EMPTY_DNS_HASHES = [null, []].map((value) => hash({defined: true, value}));
+function equivalentEmptyDnsField(field, before, after) {
+  return EMPTY_DNS_FIELDS.some((key) => field === `host.${key}`) &&
+    EMPTY_DNS_HASHES.includes(before) && EMPTY_DNS_HASHES.includes(after);
+}
+function matchesBaselineRuntimeFingerprint(m, name, container, expected) {
+  const input = containerFingerprintInput(baselineRuntimeContainer(m, name, container));
+  if (hash(input) === expected) return true;
+  // Historical manifests contain raw fingerprints. Only representations of
+  // present, empty DNS lists can vary when comparing to one of those hashes.
+  const empty = EMPTY_DNS_FIELDS.filter((key) => {
+    const value = input.host[key];
+    return value === null || (Array.isArray(value) && value.length === 0);
+  });
+  for (let choice = 0; choice < 2 ** empty.length; choice++) {
+    for (const [index, key] of empty.entries())
+      input.host[key] = choice & (1 << index) ? [] : null;
+    if (hash(input) === expected) return true;
+  }
+  return false;
+}
 function runtimeFieldHashes(m, name, container) {
   const input = containerFingerprintInput(baselineRuntimeContainer(m, name, container));
   const fields = Object.entries(input).flatMap(([section, value]) =>
@@ -623,7 +645,8 @@ function runtimeFieldHashes(m, name, container) {
 }
 function changedRuntimeFields(previous, current) {
   return [...new Set([...Object.keys(previous), ...Object.keys(current)])]
-    .filter((field) => previous[field] !== current[field])
+    .filter((field) => previous[field] !== current[field] &&
+      !equivalentEmptyDnsField(field, previous[field], current[field]))
     .sort();
 }
 function runtimeFingerprintDifferences(m, name, before, after) {
@@ -1121,6 +1144,26 @@ function expectsScopedDependencyLabel(m, name, service, container, receipt) {
     receipt.currentRecords?.[name] &&
     hash(receipt.currentRecords[name]) === hash(containerRecord(container));
 }
+function verifyScopedAttempt(m, receipt, attempt, service, container) {
+  const labels = container.Config.Labels;
+  const side = attempt.side;
+  const image = m.images[attempt.name];
+  const graph = hash(service.depends_on || {});
+  check(m.composeNoDeps && receipt.touched.includes(attempt.name) &&
+    ['baseline', 'candidate'].includes(side) &&
+    receipt.currentIds[attempt.name] === attempt.previousId &&
+    attempt.record.id !== attempt.previousId &&
+    hash(attempt.record) === hash(containerRecord(container)) &&
+    container.Image === image[side === 'candidate' ? 'imageId' : 'previousImageId'] &&
+    container.Config.Image === image[side === 'candidate' ? 'reference' : 'previousReference'] &&
+    attempt.modelSha256 === m.compose[side + 'ConfigSha256'] &&
+    labels['com.docker.compose.project.config_files'] === m.compose[side + 'Files'].map((file) => file.path).join(',') &&
+    labels['com.docker.compose.version'] === m.composeNoDeps.version &&
+    labels['com.docker.compose.depends_on'] === '' &&
+    labels['com.docker.compose.config-hash'] === attempt.creatorConfigSha256 &&
+    (!attempt.dependsOnSha256 || attempt.dependsOnSha256 === graph), 'ATTEMPT_PROVENANCE_DRIFT');
+  return {...attempt, dependsOnSha256: graph};
+}
 function saveReceipt(m, receipt) {
   const file = receiptPath(m);
   writePrivateJson(file, receipt);
@@ -1190,6 +1233,9 @@ function createTool(options = {}) {
     options.imageEvidence ||
     ((m, id) => readImageEvidence(m, id, sanitizedEnvironment()));
   let operationFence = null;
+  // Only the live invocation can use a failed attempt to authorize replacement.
+  // The durable receipt copy is evidence for diagnosis, not a trusted runtime record.
+  const repairableAttempts = new WeakMap();
   function fence(m) {
     if (operationFence) {
       const current = JSON.parse(readProtected(fencePath(m), true));
@@ -1243,7 +1289,7 @@ function createTool(options = {}) {
       );
   }
   const json = (m, args) => JSON.parse(docker(m, args));
-  function collect(m, receipt, backendRollback) {
+  function collect(m, receipt, backendRollback, attempt) {
     validateFiles(m);
     const recovery = m.compatibilityProfile === compat.RECOVERY ? (options.composeAttestation || compat.attestRecovery)(m.docker) : null;
     if (recovery) check(recovery.profileId === compat.RECOVERY && recovery.plugin?.path === compat.profile(compat.RECOVERY).composePath &&
@@ -1338,11 +1384,14 @@ function createTool(options = {}) {
     const rawVersion = docker(m, ['compose', 'version', '--short']);
     if (m.composeNoDeps)
       check(rawVersion === m.composeNoDeps.version, 'COMPOSE_SCOPED_DEPENDENCIES_VERSION');
+    let scopedAttempt;
     for (const name of m.services) {
       const c = containers[name];
       if (!c && backendRollback && name === 'backend') continue;
       if (backendRollback === 'protected' && name === 'backend') continue;
       check(inspectedImages[c.Image], 'RUNTIME_IMAGE_DRIFT');
+      if (attempt?.name === name)
+        scopedAttempt = verifyScopedAttempt(m, receipt, attempt, effectiveBefore.services[name], c);
       verifyRuntimeService(
         name,
         effectiveBefore.services[name],
@@ -1352,13 +1401,14 @@ function createTool(options = {}) {
         {
           check,
           equal,
-          scopedDependencies: Boolean(backendRollback && name === 'backend') ||
+          scopedDependencies: scopedAttempt?.name === name || Boolean(backendRollback && name === 'backend') ||
             expectsScopedDependencyLabel(m, name, effectiveBefore.services[name], c, receipt),
           verifyConfiguredAliases: Boolean(backendRollback && name === 'backend' &&
             c.State.Status === 'created'),
         },
       );
     }
+    check(!attempt || scopedAttempt, 'ATTEMPT_PROVENANCE_DRIFT');
     if (recovery) { try { compat.composeMetadata(json(m, ['compose', 'docker-cli-plugin-metadata']), recovery.docker, compat.profile(compat.RECOVERY)); }
       catch { throw new ReleaseError('COMPOSE_CREATOR_EVIDENCE'); } }
     const creator = structuredClone(before);
@@ -1553,7 +1603,8 @@ function createTool(options = {}) {
         hash(active) === m.security.activeConfigSha256,
       'CADDY_CONFIG_DRIFT',
     );
-    return { before, after, containers, ...(compatibilityBinding ? {compatibilityBinding} : {}) };
+    return { before, after, containers, ...(scopedAttempt ? {scopedAttempt} : {}),
+      ...(compatibilityBinding ? {compatibilityBinding} : {}) };
   }
   function verifyState(m, snapshot, receipt, rollback = false) {
     if (receipt && m.compatibilityProfile === compat.RECOVERY) check(hash(receipt.compatibilityBinding || null) === hash(snapshot.compatibilityBinding), 'RECEIPT_MANIFEST_MISMATCH');
@@ -1564,8 +1615,11 @@ function createTool(options = {}) {
       if (!m.services.includes(name))
         equal(record, baseline, 'PROTECTED_CONTAINER_DRIFT');
       else {
+        // The independently checked attempt may be replaced, but cannot be
+        // accepted as active. collect still verifies its full Compose runtime.
+        if (rollback && snapshot.scopedAttempt?.name === name) continue;
         check(
-          baselineRuntimeFingerprint(m, name, c) === baseline.configurationSha256,
+          matchesBaselineRuntimeFingerprint(m, name, c, baseline.configurationSha256),
           'RUNTIME_CONFIG_DRIFT',
         );
         if (c.Id === baseline.id)
@@ -1644,7 +1698,7 @@ function createTool(options = {}) {
       undefined, expectedBinding,
     );
   }
-  function recordAttempt(m, receipt, name, persist = saveReceipt) {
+  function recordAttempt(m, receipt, name, side, persist) {
     // Read just our service after Docker returns/fails. Never assume its ID survived.
     const ids = docker(m, [
       'ps',
@@ -1668,25 +1722,57 @@ function createTool(options = {}) {
         ),
       'ATTEMPT_CONTAINER_UNSAFE',
     );
-    const fingerprint = baselineRuntimeFingerprint(m, name, c);
-    if (fingerprint !== m.baselineContainers[name].configurationSha256) {
+    const record = containerRecord(c);
+    const previousId = receipt.currentIds[name];
+    const labels = c.Config.Labels;
+    const attempt = m.composeNoDeps && c.Id !== previousId ? {
+      name, side, previousId, record, modelSha256: m.compose[side + 'ConfigSha256'],
+      creatorConfigSha256: labels['com.docker.compose.config-hash'],
+    } : null;
+    if (attempt)
+      check(labels['com.docker.compose.version'] === m.composeNoDeps.version &&
+        labels['com.docker.compose.depends_on'] === '', 'ATTEMPT_CONTAINER_UNSAFE');
+    const expected = m.baselineContainers[name].configurationSha256;
+    if (!matchesBaselineRuntimeFingerprint(m, name, c, expected)) {
       const evidence = receipt.previousRuntimeFields?.[name];
       receipt.runtimeFingerprintFailure = {
         service: name, containerId: c.Id,
-        expected: m.baselineContainers[name].configurationSha256, observed: fingerprint,
+        expected, observed: baselineRuntimeFingerprint(m, name, c),
         fields: evidence ? changedRuntimeFields(evidence, runtimeFieldHashes(m, name, c)) : null,
       };
+      if (attempt) {
+        let proof;
+        try {
+          proof = collect(m, receipt, false, attempt).scopedAttempt;
+        } catch (error) {
+          receipt.scopedAttemptFailure = failureCode(error);
+        }
+        if (proof) {
+          receipt.scopedAttempts = {...receipt.scopedAttempts, [name]: proof};
+          persist(m, receipt);
+          repairableAttempts.set(receipt, proof);
+        }
+      }
       throw new ReleaseError('ATTEMPT_RUNTIME_FINGERPRINT_DRIFT');
     }
-    if (m.composeNoDeps && c.Id !== receipt.currentIds[name])
-      check(
-        c.Config.Labels['com.docker.compose.version'] === m.composeNoDeps.version &&
-          c.Config.Labels['com.docker.compose.depends_on'] === '',
-        'ATTEMPT_CONTAINER_UNSAFE',
-      );
     receipt.currentIds[name] = c.Id;
-    receipt.currentRecords[name] = containerRecord(c);
+    receipt.currentRecords[name] = record;
     persist(m, receipt);
+    repairableAttempts.delete(receipt);
+  }
+  function runAttempt(m, receipt, name, side, persist = saveReceipt, verifyFence = fence) {
+    try {
+      up(m, m.compose[side + 'Files'], name, receipt.compatibilityBinding, verifyFence);
+    } catch (error) {
+      if (error.code === 'DOCKER_COMMAND_FAILED') recordAttempt(m, receipt, name, side, persist);
+      throw error;
+    }
+    recordAttempt(m, receipt, name, side, persist);
+  }
+  function verifyRollbackStart(m, receipt) {
+    const attempt = repairableAttempts.get(receipt);
+    verifyState(m, collect(m, receipt, false, attempt), receipt, true);
+    return attempt;
   }
   function restore(m, receipt) {
     check(
@@ -1695,12 +1781,11 @@ function createTool(options = {}) {
         receipt.touched.every((s) => m.services.includes(s)),
       'ROLLBACK_RECEIPT_REQUIRED',
     );
-    verifyState(m, collect(m, receipt), receipt, true);
+    verifyRollbackStart(m, receipt);
     receipt.status = 'rolling-back';
     saveReceipt(m, receipt);
     for (const name of [...receipt.touched].reverse()) {
-      up(m, m.compose.baselineFiles, name, receipt.compatibilityBinding);
-      recordAttempt(m, receipt, name);
+      runAttempt(m, receipt, name, 'baseline');
       const snapshot = collect(m, receipt);
       verifyState(m, snapshot, receipt, true);
       check(
@@ -1771,15 +1856,7 @@ function createTool(options = {}) {
           receipt.status = 'activating';
           receipt.touched.push(name);
           saveReceipt(m, receipt);
-          let uncertain = false;
-          try {
-            up(m, m.compose.candidateFiles, name, receipt.compatibilityBinding);
-          } catch (error) {
-            uncertain = error.code === 'DOCKER_OPERATION_INDETERMINATE';
-            throw error;
-          } finally {
-            if (!uncertain) recordAttempt(m, receipt, name);
-          }
+          runAttempt(m, receipt, name, 'candidate');
           const snapshot = collect(m, receipt);
           verifyState(m, snapshot, receipt, true);
           check(
@@ -1933,14 +2010,7 @@ function createTool(options = {}) {
       writePrivateJson(file, receipt, true);
 
       function change(name, candidate) {
-        try {
-          up(m, candidate ? m.compose.candidateFiles : m.compose.baselineFiles,
-            name, undefined, originalFence);
-        } catch (error) {
-          if (error.code === 'DOCKER_COMMAND_FAILED') recordAttempt(m, receipt, name, persist);
-          throw error;
-        }
-        recordAttempt(m, receipt, name, persist);
+        runAttempt(m, receipt, name, candidate ? 'candidate' : 'baseline', persist, originalFence);
         const snapshot = collect(m, receipt);
         verifyState(m, snapshot, receipt, true);
         const c = snapshot.containers[name];
@@ -1973,9 +2043,9 @@ function createTool(options = {}) {
         }
         try {
           originalFence();
-          verifyState(m, collect(m, receipt), receipt, true);
+          const attempt = verifyRollbackStart(m, receipt);
           const restoreNames = ['frontend', 'backend'].filter((name) =>
-            receipt.currentIds[name] !== m.baselineContainers[name].id);
+            receipt.currentIds[name] !== m.baselineContainers[name].id || name === attempt?.name);
           receipt.status = 'rolling-back';
           persist(m, receipt);
           for (const name of restoreNames) change(name, false);
@@ -2007,7 +2077,26 @@ function createTool(options = {}) {
       equal(containerRecord(snapshot.containers[name]), m.baselineContainers[name], 'PROTECTED_CONTAINER_DRIFT');
     return snapshot;
   }
-  return { plan, activate, rollback, planRecovery, recover, inspectBackendRollback,
+  function inspectFinalization(m, originalReceipt, records) {
+    const {backend, frontend} = records;
+    const receipt = {...originalReceipt, status: 'active',
+      currentIds: {...originalReceipt.currentIds, backend: backend.id, frontend: frontend.id},
+      currentRecords: {backend, frontend}};
+    const snapshot = collect(m, receipt);
+    verifyState(m, snapshot, receipt);
+    verifyRecoveryHealth(snapshot);
+    for (const name of ['backend', 'frontend']) {
+      const c = snapshot.containers[name];
+      const labels = c.Config.Labels;
+      check(c.Image === m.images[name].imageId && c.State.Health?.Status === 'healthy' &&
+        !c.State.OOMKilled && !c.State.Paused && !c.State.Restarting &&
+        labels['com.docker.compose.depends_on'] === '' &&
+        labels['com.docker.compose.project.config_files'] === m.compose.candidateFiles.map(({path}) => path).join(','),
+      'FINALIZATION_CONTAINER_PROVENANCE');
+    }
+    return snapshot;
+  }
+  return { plan, activate, rollback, planRecovery, recover, inspectBackendRollback, inspectFinalization,
     checkBackendRollbackIncident: recoveryEvidence };
 }
 function main(argv) {
@@ -2053,6 +2142,8 @@ module.exports = {
   feedGuardRecord,
   containerFingerprint,
   baselineRuntimeFingerprint,
+  matchesBaselineRuntimeFingerprint,
+  equivalentEmptyDnsField,
   runtimeFieldHashes,
   runtimeFingerprintDifferences,
   networkFingerprint,

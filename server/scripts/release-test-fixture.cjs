@@ -376,7 +376,7 @@ function fixture(services = ['backend']) {
             Status: 'exited',
             ExitCode: 1,
           });
-        throw new Error('Docker diagnostic containing must-not-be-logged');
+        throw new ReleaseError('DOCKER_COMMAND_FAILED');
       }
       return '';
     }
