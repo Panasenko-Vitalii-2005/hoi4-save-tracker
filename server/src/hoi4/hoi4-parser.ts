@@ -14,6 +14,7 @@ import {
   findDirectBlocks,
   parseGlobalNavalLossHistory,
   readDirectScalar,
+  type LocatedBlock,
 } from './naval-loss/global-history.parser';
 import { aggregateCreditedNavalKills } from './naval-loss/naval-kill.aggregator';
 import { resolveCreditedNavalKills } from './naval-loss/naval-kill.resolver';
@@ -100,7 +101,10 @@ export interface CountryStats {
 
   shipProductionDockyards: number;
   repairDockyards: number;
+  /** Legacy display aggregate with a physical fallback. Use dockyardAssignments. */
   effectiveDockyards: number;
+  dockyardAssignments?: DockyardAssignments;
+  industryEstimatesAvailable?: boolean;
   occupiedMilitaryFactories: number;
   subjectMilitaryFactories: number;
   subjectCivilianFactories: number;
@@ -115,6 +119,11 @@ export interface CountryStats {
 /** World totals mirror CountryStats without the tag. */
 export type CountryTotals = Omit<CountryStats, 'tag'>;
 
+export interface DockyardAssignments {
+  production: number | null;
+  repair: number | null;
+}
+
 type RulingIdeology = 'communism' | 'democratic' | 'fascism' | 'neutrality';
 
 export interface AnalyzeResult {
@@ -123,6 +132,7 @@ export interface AnalyzeResult {
   gameVersion?: string;
   /** Whether the physical industry pass found recognizable state records. */
   stateIndustryAvailable?: boolean;
+  industryAccountingVersion?: 2;
   rulingIdeologies?: Partial<Record<string, RulingIdeology>>;
   file_size_mb: number;
   parse_seconds: number;
@@ -258,6 +268,7 @@ export interface IndustryAnalysisContext {
   readonly occupationLawsByController: Readonly<
     Record<string, ReadonlyMap<number, string>>
   >;
+  readonly defaultOccupationLaws?: Readonly<Record<string, string>>;
 }
 
 type CountryIndustry = {
@@ -283,6 +294,16 @@ const GOVERNMENT_IN_EXILE_FACTORY_DONATION_MAX = 5;
 // `local_factories` modifiers from the base-game occupation laws. The save
 // stores the selected law id, but not the law's numeric modifier.
 const OCCUPATION_LAW_LOCAL_FACTORY_MODIFIERS: Record<string, number> = {
+  no_garrison: 0,
+  autonomous_occupation: 0,
+  foreign_civilian_oversight: 0,
+  local_police_force_garrison: 0,
+  military_governor_occupation: 0,
+  martial_law_occupation: 0,
+  brutally_oppressive_occupation: 0,
+  reconciliation: 0,
+  colonial_police: 0,
+  secretaries_general: 0,
   secret_police_oversight: 0.05,
   liberate_workers_occupation: 0.2,
   forced_labor_occupation: 0.05,
@@ -298,15 +319,27 @@ const OCCUPATION_LAW_LOCAL_FACTORY_MODIFIERS: Record<string, number> = {
 
 function occupationLocalFactoryFactor(
   state: IndustryState,
-  occupationLaws: IndustryAnalysisContext['occupationLawsByController'],
+  context: IndustryAnalysisContext,
 ): number {
   const compliance = state.compliancePercent / 100;
-  const law = occupationLaws[state.controller]?.get(state.id);
+  const law = occupationLawForState(state, context);
   return (
     0.25 +
     0.65 * compliance +
     (state.compliancePercent >= 40 ? 0.1 : 0) +
-    (law ? (OCCUPATION_LAW_LOCAL_FACTORY_MODIFIERS[law] ?? 0) : 0)
+    (law && Object.hasOwn(OCCUPATION_LAW_LOCAL_FACTORY_MODIFIERS, law)
+      ? OCCUPATION_LAW_LOCAL_FACTORY_MODIFIERS[law]
+      : 0)
+  );
+}
+
+function occupationLawForState(
+  state: IndustryState,
+  context: IndustryAnalysisContext,
+): string | undefined {
+  return (
+    context.occupationLawsByController[state.controller]?.get(state.id) ??
+    context.defaultOccupationLaws?.[state.controller]
   );
 }
 
@@ -404,8 +437,9 @@ export function calculateOccupiedIndustryByController(
   ownedMilitary: Record<string, number>;
   transferableMilitary: Record<string, number>;
 } {
-  const { coresByTag, occupationLawsByController: occupationLaws } =
+  const context =
     industryContext ?? buildIndustryAnalysisContext(countriesBlock);
+  const { coresByTag } = context;
   const groupsByController: Record<
     string,
     Record<string, OccupiedIndustryGroup>
@@ -445,7 +479,7 @@ export function calculateOccupiedIndustryByController(
       continue;
     }
 
-    const occupationLaw = occupationLaws[state.controller]?.get(state.id);
+    const occupationLaw = occupationLawForState(state, context);
     if (
       state.owner === state.controller &&
       occupationLaw === 'autonomous_occupation'
@@ -459,10 +493,7 @@ export function calculateOccupiedIndustryByController(
       continue;
     }
 
-    const localFactoryFactor = occupationLocalFactoryFactor(
-      state,
-      occupationLaws,
-    );
+    const localFactoryFactor = occupationLocalFactoryFactor(state, context);
     const ownership = state.owner === state.controller ? 'self' : 'foreign';
     const key = `${state.occupiedTag}:${ownership}`;
     groupsByController[state.controller] ??= {};
@@ -607,8 +638,12 @@ function getDirectNamedBlock(text: string, name: string): string | null {
 
 function parseOccupationLawsByController(
   countriesBlock: string,
-): Record<string, Map<number, string>> {
-  const result: Record<string, Map<number, string>> = {};
+): Pick<
+  IndustryAnalysisContext,
+  'occupationLawsByController' | 'defaultOccupationLaws'
+> {
+  const occupationLawsByController: Record<string, Map<number, string>> = {};
+  const defaultOccupationLaws: Record<string, string> = {};
   const countryMatches = allMatches(COUNTRY_TAG_RE, countriesBlock);
 
   for (let i = 0; i < countryMatches.length; i++) {
@@ -623,9 +658,15 @@ function parseOccupationLawsByController(
       countryBlock,
       'occupation_status',
     );
-    const occupation = occupationStatus
-      ? getDirectNamedBlock(occupationStatus, 'occupation')
-      : null;
+    if (!occupationStatus) continue;
+    const defaultLaw = readDirectScalar(
+      occupationStatus,
+      0,
+      occupationStatus.length,
+      'default_law',
+    );
+    if (defaultLaw) defaultOccupationLaws[tag] = defaultLaw;
+    const occupation = getDirectNamedBlock(occupationStatus, 'occupation');
     if (!occupation) continue;
 
     const laws = new Map<number, string>();
@@ -644,10 +685,15 @@ function parseOccupationLawsByController(
       }
     }
 
-    if (laws.size > 0) result[tag] = laws;
+    if (laws.size > 0) occupationLawsByController[tag] = laws;
   }
 
-  return result;
+  return {
+    occupationLawsByController,
+    ...(Object.keys(defaultOccupationLaws).length
+      ? { defaultOccupationLaws }
+      : {}),
+  };
 }
 
 function parseCountryIndustryByTag(
@@ -1159,7 +1205,7 @@ export function buildIndustryAnalysisContext(
 ): IndustryAnalysisContext {
   return {
     coresByTag: parseCoresByTag(countriesBlock),
-    occupationLawsByController: parseOccupationLawsByController(countriesBlock),
+    ...parseOccupationLawsByController(countriesBlock),
   };
 }
 
@@ -1169,8 +1215,9 @@ export function calculateOwnedCivilianFactoriesByController(
   health: 'level' | 'healthy' = 'level',
   industryContext?: IndustryAnalysisContext,
 ): Record<string, number> {
-  const { coresByTag, occupationLawsByController: occupationLaws } =
+  const context =
     industryContext ?? buildIndustryAnalysisContext(countriesBlock);
+  const { coresByTag } = context;
 
   const result: Record<string, number> = {};
 
@@ -1188,8 +1235,7 @@ export function calculateOwnedCivilianFactoriesByController(
     const isAutonomousOwnOccupation =
       state.owner === state.controller &&
       state.occupiedTag !== null &&
-      occupationLaws[state.controller]?.get(state.id) ===
-        'autonomous_occupation';
+      occupationLawForState(state, context) === 'autonomous_occupation';
 
     const countsAsOwned = state.occupiedTag
       ? isControllerCore || isAutonomousOwnOccupation
@@ -1207,9 +1253,8 @@ export function calculateAvailableCivilianByController(
 ): Record<string, number> {
   const cleanByController: Record<string, number> = {};
   const occupiedRawByController: Record<string, number> = {};
-  const occupationLaws =
-    industryContext?.occupationLawsByController ??
-    parseOccupationLawsByController(countriesBlock);
+  const context =
+    industryContext ?? buildIndustryAnalysisContext(countriesBlock);
 
   for (const state of industryStates) {
     if (state.civilianFactories <= 0) {
@@ -1222,7 +1267,7 @@ export function calculateAvailableCivilianByController(
       continue;
     }
 
-    const factor = occupationLocalFactoryFactor(state, occupationLaws);
+    const factor = occupationLocalFactoryFactor(state, context);
 
     acc(
       occupiedRawByController,
@@ -1254,8 +1299,9 @@ export function calculateEffectiveOwnMilitaryFactoriesByController(
   industryContext?: IndustryAnalysisContext,
 ): Record<string, number> {
   const result: Record<string, number> = {};
-  const { coresByTag, occupationLawsByController: occupationLaws } =
+  const context =
     industryContext ?? buildIndustryAnalysisContext(countriesBlock);
+  const { coresByTag } = context;
   for (const state of industryStates) {
     const factories =
       health === 'level'
@@ -1267,8 +1313,7 @@ export function calculateEffectiveOwnMilitaryFactoriesByController(
       coresByTag[state.controller]?.has(state.id) ?? false;
     const isAutonomousOwnOccupation =
       state.occupiedTag !== null &&
-      occupationLaws[state.controller]?.get(state.id) ===
-        'autonomous_occupation';
+      occupationLawForState(state, context) === 'autonomous_occupation';
     const countsAsOwned = state.occupiedTag
       ? isControllerCore || isAutonomousOwnOccupation
       : isControllerCore;
@@ -1278,127 +1323,63 @@ export function calculateEffectiveOwnMilitaryFactoriesByController(
   return result;
 }
 
-function calculateRuntimeDockyards(countryBlock: string): {
-  shipProduction: number;
-  repair: number;
-  effective: number;
-} {
-  let navalProduction = 0;
-  let refitProduction = 0;
+function readSavedCount(
+  content: string,
+  block: LocatedBlock,
+  field: string,
+): number | null {
+  const raw = readDirectScalar(content, block.bodyStart, block.bodyEnd, field);
+  if (raw === null || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
+}
 
-  const navalLineRe = /\bnaval_lines\s*=\s*\{/g;
-  let navalMatch: RegExpExecArray | null;
-
-  while ((navalMatch = navalLineRe.exec(countryBlock)) !== null) {
-    const [lineBlock, lineEnd] = extractBlock(
-      countryBlock,
-      navalMatch.index + navalMatch[0].length,
+function parseDockyardAssignments(
+  content: string,
+  productionBlocks: readonly LocatedBlock[],
+  strategicNavyBlock: LocatedBlock | undefined,
+): DockyardAssignments {
+  let production: number | null = null;
+  if (productionBlocks.length === 1 && productionBlocks[0].complete) {
+    const { bodyStart, bodyEnd } = productionBlocks[0];
+    const lines = findDirectBlocks(content, bodyStart, bodyEnd).filter(
+      ({ key }) => key === 'naval_lines' || key === 'ship_refit_lines',
     );
-
-    navalProduction += Number(
-      /\bactive_factories\s*=\s*(\d+)/.exec(lineBlock)?.[1] ?? 0,
-    );
-
-    navalLineRe.lastIndex = lineEnd;
+    production = 0;
+    for (const line of lines) {
+      const active = line.complete
+        ? readSavedCount(content, line, 'active_factories')
+        : null;
+      if (active === null) {
+        production = null;
+        break;
+      }
+      production += active;
+      if (!Number.isSafeInteger(production)) {
+        production = null;
+        break;
+      }
+    }
   }
-
-  const refitLineRe = /\bship_refit_lines\s*=\s*\{/g;
-  let refitMatch: RegExpExecArray | null;
-
-  while ((refitMatch = refitLineRe.exec(countryBlock)) !== null) {
-    const [lineBlock, lineEnd] = extractBlock(
-      countryBlock,
-      refitMatch.index + refitMatch[0].length,
-    );
-
-    refitProduction += Number(
-      /\bactive_factories\s*=\s*(\d+)/.exec(lineBlock)?.[1] ?? 0,
-    );
-
-    refitLineRe.lastIndex = lineEnd;
-  }
-
-  const repair = Number(
-    /\bnum_used_dockyards\s*=\s*(\d+)/.exec(countryBlock)?.[1] ?? 0,
-  );
-
-  const shipProduction = navalProduction + refitProduction;
-
   return {
-    shipProduction,
-    repair,
-    effective: shipProduction + repair,
+    production,
+    repair: strategicNavyBlock
+      ? readSavedCount(content, strategicNavyBlock, 'num_used_dockyards')
+      : null,
   };
 }
 
-function calculateEffectiveDockyards(
-  countriesBlock: string,
-): Record<string, number> {
-  const result: Record<string, number> = {};
-
-  const countryMatches = allMatches(COUNTRY_TAG_RE, countriesBlock);
-
-  for (let i = 0; i < countryMatches.length; i++) {
-    const tag = countryMatches[i][1];
-
-    const blockStart = countryMatches[i].index + countryMatches[i][0].length;
-
-    const blockEnd =
-      i + 1 < countryMatches.length
-        ? countryMatches[i + 1].index
-        : countriesBlock.length;
-
-    const countryBlock = countriesBlock.slice(blockStart, blockEnd);
-
-    let productionDockyards = 0;
-
-    const navalLineRe = /\bnaval_lines\s*=\s*\{/g;
-    let navalMatch: RegExpExecArray | null;
-
-    while ((navalMatch = navalLineRe.exec(countryBlock)) !== null) {
-      const block = extractBlock(
-        countryBlock,
-        navalMatch.index + navalMatch[0].length,
-      )[0];
-
-      navalLineRe.lastIndex =
-        navalMatch.index + navalMatch[0].length + block.length + 1;
-
-      productionDockyards += Number(
-        /\bactive_factories\s*=\s*(\d+)/.exec(block)?.[1] ?? 0,
-      );
-    }
-
-    const refitLineRe = /\bship_refit_lines\s*=\s*\{/g;
-
-    let refitMatch: RegExpExecArray | null;
-
-    while ((refitMatch = refitLineRe.exec(countryBlock)) !== null) {
-      const block = extractBlock(
-        countryBlock,
-        refitMatch.index + refitMatch[0].length,
-      )[0];
-
-      refitLineRe.lastIndex =
-        refitMatch.index + refitMatch[0].length + block.length + 1;
-
-      productionDockyards += Number(
-        /\bactive_factories\s*=\s*(\d+)/.exec(block)?.[1] ?? 0,
-      );
-    }
-
-    const repairDockyards = Number(
-      /\bnum_used_dockyards\s*=\s*(\d+)/.exec(countryBlock)?.[1] ?? 0,
-    );
-
-    const effective = productionDockyards + repairDockyards;
-
-    if (effective > 0) {
-      result[tag] = effective;
-    }
+function sumDockyardAssignments(
+  countries: readonly CountryStats[],
+  field: keyof DockyardAssignments,
+): number | null {
+  let total = 0;
+  for (const country of countries) {
+    const count = country.dockyardAssignments?.[field];
+    if (count == null) return null;
+    total += count;
   }
-
-  return result;
+  return countries.length && Number.isSafeInteger(total) ? total : null;
 }
 
 // ── Main analyzer ─────────────────────────────────────────────────────────────
@@ -1448,14 +1429,20 @@ export function analyzeSave(
   );
   const countryBlockByTag = buildCountryBlockByTag(countryProductionIndex);
   const rulingIdeologies: Partial<Record<string, RulingIdeology>> = {};
+  const dockyardsByAssignment = new Map<string, DockyardAssignments>();
   for (const {
     countryTag,
     countryBlock,
     politicsBlock,
+    productionBlocks,
+    strategicNavyBlock,
   } of countryProductionIndex) {
-    if (!politicsBlock || countryBlockByTag.get(countryTag) !== countryBlock) {
-      continue;
-    }
+    if (countryBlockByTag.get(countryTag) !== countryBlock) continue;
+    dockyardsByAssignment.set(
+      countryTag,
+      parseDockyardAssignments(content, productionBlocks, strategicNavyBlock),
+    );
+    if (!politicsBlock) continue;
     const ideology = readDirectScalar(
       content,
       politicsBlock.bodyStart,
@@ -1569,8 +1556,6 @@ export function analyzeSave(
   const milFacByTag: Record<string, number> = {}; // states → state → buildings.arms_factory
   const civFacByTag: Record<string, number> = {}; // states → state → buildings.industrial_complex
   const docksByTag: Record<string, number> = {}; // states → state → buildings.dockyard
-  const shipProductionDockyardsByTag: Record<string, number> = {};
-  const repairDockyardsByTag: Record<string, number> = {};
   // Parse war_relation blocks into a raw array of ParsedWarCasualties
   const parsedWarCasualties: ParsedWarCasualties[] = [];
   const WAR_REL_RE = /\bwar_relation\s*=\s*\{/g;
@@ -1646,7 +1631,6 @@ export function analyzeSave(
   let governmentInExileFactoriesByTag: Record<string, number> = {};
   let countryIndustryByTag: Record<string, CountryIndustry> = {};
   let rulingLeaderTraitsByTag: Record<string, string[]> = {};
-  let effectiveDockyardsByTag: Record<string, number> = {};
   let availableMilitaryByTag: Record<string, number> = {};
   let industryStates: IndustryState[] = [];
   const statesMatch = /\nstates\s*=\s*\{/.exec(content);
@@ -1697,14 +1681,6 @@ export function analyzeSave(
       const bs = cms[i].index + cms[i][0].length;
       const be = i + 1 < cms.length ? cms[i + 1].index : cb.length;
       const countryBlock = cb.slice(bs, be);
-      const runtimeDockyards = calculateRuntimeDockyards(countryBlock);
-
-      shipProductionDockyardsByTag[owner] = runtimeDockyards.shipProduction;
-
-      repairDockyardsByTag[owner] = runtimeDockyards.repair;
-
-      effectiveDockyardsByTag[owner] = runtimeDockyards.effective;
-
       for (const um of allMatches(UNITS_RE, countryBlock)) {
         const [ub] = extractBlock(countryBlock, um.index + um[0].length);
         for (const dm of allMatches(DIVISION_RE, ub)) {
@@ -1738,6 +1714,24 @@ export function analyzeSave(
   const industryContext = countriesBlock
     ? buildIndustryAnalysisContext(countriesBlock)
     : undefined;
+  const unsupportedIndustry = new Set<string>();
+  if (industryContext) {
+    for (const state of industryStates) {
+      if (
+        !state.occupiedTag ||
+        !(state.civilianFactories || state.militaryFactories) ||
+        industryContext.coresByTag[state.controller]?.has(state.id)
+      )
+        continue;
+      const law = occupationLawForState(state, industryContext);
+      if (law && !Object.hasOwn(OCCUPATION_LAW_LOCAL_FACTORY_MODIFIERS, law)) {
+        unsupportedIndustry.add(state.controller);
+      }
+    }
+    for (const { subject, overlord } of subjectRelations) {
+      if (unsupportedIndustry.has(subject)) unsupportedIndustry.add(overlord);
+    }
+  }
   finishPhase('industryContext');
   if (countriesBlock) {
     const occupiedIndustry = calculateOccupiedIndustryByController(
@@ -1817,8 +1811,6 @@ export function analyzeSave(
       countriesBlock,
     );
     finishPhase('rulingLeaderTraits');
-    effectiveDockyardsByTag = calculateEffectiveDockyards(countriesBlock);
-    finishPhase('effectiveDockyards');
   }
   const availableCivilianByTag = countriesBlock
     ? calculateAvailableCivilianByController(
@@ -1925,9 +1917,12 @@ export function analyzeSave(
   for (const tag of Object.keys(shipsByTag)) allTags.add(tag);
   for (const tag of Object.keys(milFacByTag)) allTags.add(tag);
   for (const tag of Object.keys(civFacByTag)) allTags.add(tag);
+  for (const tag of Object.keys(docksByTag)) allTags.add(tag);
 
-  for (const tag of Object.keys(effectiveDockyardsByTag)) {
-    allTags.add(tag);
+  for (const [tag, assignments] of dockyardsByAssignment) {
+    if ((assignments.production ?? 0) + (assignments.repair ?? 0) > 0) {
+      allTags.add(tag);
+    }
   }
   for (const tag of Object.keys(occupiedMilFacByController)) {
     allTags.add(tag);
@@ -1942,9 +1937,6 @@ export function analyzeSave(
     allTags.add(tag);
   }
   for (const tag of Object.keys(tradeCivByTag)) {
-    allTags.add(tag);
-  }
-  for (const tag of Object.keys(effectiveDockyardsByTag)) {
     allTags.add(tag);
   }
   for (const tag of Object.keys(subjectMilByTag)) {
@@ -1963,6 +1955,12 @@ export function analyzeSave(
 
   const byCountry: CountryStats[] = [];
   for (const tag of allTags) {
+    const dockyardAssignments = dockyardsByAssignment.get(tag) ?? {
+      production: null,
+      repair: null,
+    };
+    const legacyAssigned =
+      (dockyardAssignments.production ?? 0) + (dockyardAssignments.repair ?? 0);
     const warCasualtiesForTag: CountryWarCasualties[] = [];
     for (const entry of parsedWarCasualties) {
       if (entry.firstTag === tag) {
@@ -2003,9 +2001,14 @@ export function analyzeSave(
       militaryFactories: milFacByTag[tag] ?? 0,
       civilianFactories: civFacByTag[tag] ?? 0,
       dockyards: docksByTag[tag] ?? 0,
-      effectiveDockyards: effectiveDockyardsByTag[tag] ?? docksByTag[tag] ?? 0,
-      shipProductionDockyards: shipProductionDockyardsByTag[tag] ?? 0,
-      repairDockyards: repairDockyardsByTag[tag] ?? 0,
+      effectiveDockyards: legacyAssigned || (docksByTag[tag] ?? 0),
+      shipProductionDockyards: dockyardAssignments.production ?? 0,
+      repairDockyards: dockyardAssignments.repair ?? 0,
+      dockyardAssignments,
+      industryEstimatesAvailable:
+        industryStates.length > 0 &&
+        countryBlockByTag.has(tag) &&
+        !unsupportedIndustry.has(tag),
       occupiedMilitaryFactories: occupiedMilFacByController[tag] ?? 0,
       subjectMilitaryFactories: subjectMilByTag[tag] ?? 0,
       subjectCivilianFactories: subjectCivByTag[tag] ?? 0,
@@ -2035,6 +2038,17 @@ export function analyzeSave(
 
   // ── Compute totals (same shape as CountryStats minus tag) ──
   const totals: CountryTotals = {
+    dockyardAssignments: {
+      production: sumDockyardAssignments(byCountry, 'production'),
+      repair: sumDockyardAssignments(byCountry, 'repair'),
+    },
+    industryEstimatesAvailable:
+      industryStates.length > 0 &&
+      byCountry.every(
+        (country) =>
+          country.industryEstimatesAvailable ||
+          !/^[A-Z][A-Z0-9]{2}$/.test(country.tag),
+      ),
     divisions: byCountry.reduce((n, r) => n + r.divisions, 0),
     manpowerInField: byCountry.reduce((n, r) => n + r.manpowerInField, 0),
     // Do not aggregate manpowerCasualties here; raw entries are returned in
@@ -2105,6 +2119,7 @@ export function analyzeSave(
     game_date: gameDate,
     ...(gameVersion ? { gameVersion } : {}),
     stateIndustryAvailable: industryStates.length > 0,
+    industryAccountingVersion: 2,
     rulingIdeologies,
     file_size_mb: sizeMb,
     parse_seconds: Math.round((performance.now() - t0) / 10) / 100,

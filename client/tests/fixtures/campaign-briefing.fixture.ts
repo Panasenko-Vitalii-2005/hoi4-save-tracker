@@ -4,7 +4,7 @@ date="1941.6.22.12"
 version="Operation Postern v1.19.2.0.3eb1 (85f4)"
 game_unique_id="f81d4fae-7dec-11d0-a765-00a0c91e6bf6"
 states={
-	1={ owner="GER" buildings={ industrial_complex={ level=8 } arms_factory={ level=6 } dockyard={ level=2 } } }
+	1={ owner="GER" buildings={ industrial_complex={ level=8 } arms_factory={ level=6 } dockyard={ level=3 } } }
 	2={ owner="ENG" buildings={ industrial_complex={ level=5 } } }
 }
 equipments={
@@ -39,6 +39,7 @@ countries={
       }
       naval_lines={ active_factories=2 }
     }
+    strategic_navy={ num_used_dockyards=0 }
     units={
       division={
         id={ id=33 type=51 }
@@ -55,6 +56,7 @@ countries={
   }
 	ENG={
     politics={ ruling_party=democratic }
+    cores={ 2 }
     units={
       division={
         id={ id=34 type=51 }

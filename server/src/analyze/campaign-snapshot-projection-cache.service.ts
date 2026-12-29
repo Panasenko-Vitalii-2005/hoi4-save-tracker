@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { projectEconomyLedgers } from './economy-ledger-projection';
 import type { AnalyzeResult } from '../hoi4/hoi4-parser';
+import { industryMetricValue } from '../hoi4/industry-metrics';
 import type { SaveComparisonContext } from '../hoi4/save-comparison-context';
 import {
   PersistedAnalysisResultService,
@@ -49,6 +50,7 @@ export interface CampaignSnapshotProjection {
   playerCountryTag: string | null;
   gameDate: string;
   gameVersion: string | null;
+  industryAccountingVersion?: 2;
   metrics: CampaignTrendMetrics;
   countries: CampaignTrendCountry[];
   equipmentCountries: CampaignEquipmentCountryProjection[];
@@ -78,9 +80,15 @@ function globalMetrics(result: AnalyzeResult): CampaignTrendMetrics {
     manpowerInField: finite(totals.manpowerInField),
     aircraft: finite(totals.aircraft),
     ships: finite(totals.ships),
-    militaryFactories: finite(totals.effectiveMilitaryFactories),
-    civilianFactories: finite(totals.effectiveCivilianFactories),
-    dockyards: finite(totals.effectiveDockyards),
+    militaryFactories: industryMetricValue(
+      result.totals,
+      'effectiveMilitaryFactories',
+    ),
+    civilianFactories: industryMetricValue(
+      result.totals,
+      'effectiveCivilianFactories',
+    ),
+    dockyards: industryMetricValue(result.totals, 'effectiveDockyards'),
   };
 }
 
@@ -104,9 +112,15 @@ function trendCountries(result: AnalyzeResult): CampaignTrendCountry[] {
         manpowerInField: finite(country.manpowerInField),
         aircraft: finite(country.aircraft),
         ships: finite(country.ships),
-        militaryFactories: finite(country.effectiveMilitaryFactories),
-        civilianFactories: finite(country.effectiveCivilianFactories),
-        dockyards: finite(country.effectiveDockyards),
+        militaryFactories: industryMetricValue(
+          country,
+          'effectiveMilitaryFactories',
+        ),
+        civilianFactories: industryMetricValue(
+          country,
+          'effectiveCivilianFactories',
+        ),
+        dockyards: industryMetricValue(country, 'effectiveDockyards'),
         calculatedCasualties: finite(country.calculatedWarCasualtiesTotal),
       },
     }))
@@ -218,6 +232,9 @@ export function projectSnapshot(
     playerCountryTag: context.playerCountryTag ?? null,
     gameDate: result.game_date,
     gameVersion: context.gameVersion,
+    ...(result.industryAccountingVersion
+      ? { industryAccountingVersion: result.industryAccountingVersion }
+      : {}),
     metrics: globalMetrics(result),
     countries: trendCountries(result),
     equipmentCountries: projectEquipmentCountries(result),

@@ -36,6 +36,7 @@ import {
 } from "@/lib/utils";
 import { analyzerUnavailableMessage } from "@/lib/analysis-error";
 import { appLocale, i18n, useAppTranslation } from "@/i18n";
+import { isFactoryEstimateMetric } from "@/lib/industry-metrics";
 import {
   ECONOMY_TREND_METRICS,
   ECONOMY_BALANCE_METRICS,
@@ -642,6 +643,9 @@ export function CampaignTrends({
       ? (plottedDates[index] ?? snapshot.gameDate)
       : index + 1,
   );
+  const mixedIndustryAccounting = new Set(snapshots.map(({ industryAccountingVersion }) =>
+    industryAccountingVersion,
+  )).size > 1;
 
   const selectedEquipmentDefinition = useMemo(
     () =>
@@ -727,11 +731,12 @@ export function CampaignTrends({
       const raw = snapshots.map((snapshot) =>
         metricValue(snapshot, settings.scope, countryTag, metric),
       );
-      const averaged = movingAverage(raw, settings.movingAverage);
+      const mixedFactoryEstimates = mixedIndustryAccounting && isFactoryEstimateMetric(metric);
+      const averaged = mixedFactoryEstimates ? raw : movingAverage(raw, settings.movingAverage);
       const displayed = settings.normalize ? normalize(averaged) : averaged;
       return {
         type: "scatter" as const,
-        mode: "lines+markers" as const,
+        mode: mixedFactoryEstimates ? "markers" as const : "lines+markers" as const,
         name: label,
         x: xValues,
         y: displayed,
@@ -773,6 +778,7 @@ export function CampaignTrends({
     effectiveMetrics,
     equipmentMetricLabel,
     metricLabel,
+    mixedIndustryAccounting,
     plotTheme.isDark,
     selectedHash,
     separateScale,
@@ -1412,6 +1418,10 @@ export function CampaignTrends({
                 {t("campaign.normalizedExplanation")}
               </p>
             )}
+            {trendMode === "overview" && mixedIndustryAccounting &&
+              effectiveMetrics.some(isFactoryEstimateMetric) && (
+                <p className="campaign-context-note">{t("industry.mixedTrends")}</p>
+              )}
             {trendMode === "overview" &&
               effectiveMetrics.some((metric) => economyMetricDefinition(metric)) && (
                 <p className="campaign-context-note">{t("economy.serializedNote")}</p>

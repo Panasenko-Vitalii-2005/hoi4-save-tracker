@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import type { AnalyzeResult, CountryStats } from '../hoi4/hoi4-parser';
+import { industryMetricValue } from '../hoi4/industry-metrics';
 import {
   unknownSaveComparisonContext,
   type SaveComparisonContext,
@@ -332,6 +333,8 @@ export function compareAnalysisResults(
     );
   const before = index(base);
   const after = index(target);
+  const industryAccountingChanged =
+    base.industryAccountingVersion !== target.industryAccountingVersion;
   // Neutral tag order is locale-independent; names are resolved by the existing UI.
   const countries = [...new Set([...before.keys(), ...after.keys()])]
     .sort()
@@ -339,10 +342,22 @@ export function compareAnalysisResults(
       const left = before.get(tag);
       const right = after.get(tag);
       const metrics = Object.fromEntries(
-        COUNTRY_METRICS.map((key) => [
-          key,
-          numericDiff(left?.[key], right?.[key]),
-        ]),
+        COUNTRY_METRICS.map((key) => {
+          if (
+            key === 'effectiveMilitaryFactories' ||
+            key === 'effectiveCivilianFactories' ||
+            key === 'effectiveDockyards'
+          ) {
+            const diff = numericDiff(
+              industryMetricValue(left, key),
+              industryMetricValue(right, key),
+            );
+            if (industryAccountingChanged && key !== 'effectiveDockyards')
+              diff.delta = null;
+            return [key, diff];
+          }
+          return [key, numericDiff(left?.[key], right?.[key])];
+        }),
       ) as Pick<CountryComparison, (typeof COUNTRY_METRICS)[number]>;
       return {
         tag,
@@ -350,7 +365,14 @@ export function compareAnalysisResults(
         hasChanges:
           !left ||
           !right ||
-          Object.values(metrics).some(changed) ||
+          COUNTRY_METRICS.some(
+            (key) =>
+              !(
+                industryAccountingChanged &&
+                (key === 'effectiveMilitaryFactories' ||
+                  key === 'effectiveCivilianFactories')
+              ) && changed(metrics[key]),
+          ) ||
           equipmentChanges.get(tag) === true ||
           economyChanges.get(tag) === true,
         ...metrics,
@@ -382,6 +404,7 @@ export function compareAnalysisResults(
     context: {
       chronology: chronology(base.game_date, target.game_date),
       sameAnalysis: baseHash === targetHash,
+      ...(industryAccountingChanged ? { industryAccountingChanged } : {}),
       campaignCompatibility: compatibility(
         baseContext.campaignId,
         targetContext.campaignId,

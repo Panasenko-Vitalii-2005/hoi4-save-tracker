@@ -12,6 +12,7 @@ import {
   type CampaignExportContext,
 } from "@/lib/data-export";
 import { countryFullName } from "@/lib/utils";
+import { isFactoryEstimateMetric } from "@/lib/industry-metrics";
 import { useAppTranslation } from "@/i18n";
 import { ReportMetric, ReportShell } from "./ReportShell";
 import {
@@ -86,9 +87,11 @@ function observedMaximum(
 function ReportIndustryChart({
   snapshots,
   context,
+  mixedIndustryAccounting,
 }: {
   snapshots: readonly CampaignTrendSnapshot[];
   context: CampaignExportContext;
+  mixedIndustryAccounting: boolean;
 }) {
   const { t } = useAppTranslation();
   const width = 720;
@@ -161,15 +164,24 @@ function ReportIndustryChart({
         >
           {snapshots.at(-1)?.gameDate ?? "—"}
         </text>
-        {CHART_METRICS.flatMap((metric) =>
-          segments(metric.key).map((points, index) => (
+        {CHART_METRICS.flatMap((metric) => {
+          const className = `report-chart-line ${metric.className}`;
+          if (mixedIndustryAccounting && isFactoryEstimateMetric(metric.key)) {
+            return snapshots.map((snapshot, index) => {
+              const value = snapshotMetric(snapshot, context, metric.key);
+              return value !== null && Number.isFinite(value) && (
+                <circle key={`${metric.key}-${index}`} className={className} cx={x(index)} cy={y(value)} r="2.5" />
+              );
+            });
+          }
+          return segments(metric.key).map((points, index) => (
             <polyline
               key={`${metric.key}-${index}`}
-              className={`report-chart-line ${metric.className}`}
+              className={className}
               points={points}
             />
-          )),
-        )}
+          ));
+        })}
       </svg>
     </figure>
   );
@@ -187,6 +199,10 @@ export function CampaignReport({
   const snapshots = campaign.snapshots;
   const first = snapshots[0] ?? null;
   const latest = snapshots.at(-1) ?? null;
+  const comparableEndpoints = first?.industryAccountingVersion === latest?.industryAccountingVersion;
+  const mixedIndustryAccounting = new Set(snapshots.map(({ industryAccountingVersion }) =>
+    industryAccountingVersion,
+  )).size > 1;
   const scopeName =
     context.scope === "country" && context.countryTag
       ? countryFullName(context.countryTag)
@@ -200,7 +216,7 @@ export function CampaignReport({
     () => [
       {
         label: t("report.campaign.highestMilitary"),
-        result: observedMaximum(snapshots, context, "militaryFactories"),
+        result: mixedIndustryAccounting ? null : observedMaximum(snapshots, context, "militaryFactories"),
       },
       {
         label: t("report.campaign.highestManpower"),
@@ -211,7 +227,7 @@ export function CampaignReport({
         result: observedMaximum(snapshots, context, "divisions"),
       },
     ],
-    [context, snapshots, t],
+    [context, mixedIndustryAccounting, snapshots, t],
   );
   const firstMil = first
     ? snapshotMetric(first, context, "militaryFactories")
@@ -220,7 +236,7 @@ export function CampaignReport({
     ? snapshotMetric(latest, context, "militaryFactories")
     : null;
   const milChange =
-    firstMil !== null && latestMil !== null ? latestMil - firstMil : null;
+    comparableEndpoints && firstMil !== null && latestMil !== null ? latestMil - firstMil : null;
 
   return (
     <ReportShell
@@ -250,7 +266,9 @@ export function CampaignReport({
     >
       <section className="report-section report-introduction">
         <h2>{t("report.campaign.summary")}</h2>
-        <p>{t("report.campaign.summaryText", { count: formatReportNumber(campaign.snapshotCount), first: formatReportNumber(firstMil), latest: formatReportNumber(latestMil), change: formatReportDelta(milChange) })}</p>
+        <p>{comparableEndpoints
+          ? t("report.campaign.summaryText", { count: formatReportNumber(campaign.snapshotCount), first: formatReportNumber(firstMil), latest: formatReportNumber(latestMil), change: formatReportDelta(milChange) })
+          : t("industry.mixedComparison")}</p>
       </section>
 
       <section className="report-section" aria-labelledby="campaign-overview-title">
@@ -309,7 +327,8 @@ export function CampaignReport({
                     <td className="num">{formatReportNumber(latestValue, compact)}</td>
                     <td className="num">
                       {formatReportDelta(
-                        firstValue !== null && latestValue !== null
+                        firstValue !== null && latestValue !== null &&
+                          (comparableEndpoints || !isFactoryEstimateMetric(key))
                           ? latestValue - firstValue
                           : null,
                         compact,
@@ -331,7 +350,8 @@ export function CampaignReport({
               <h2 id="campaign-chart-title">{t("report.campaign.chart")}</h2>
             </div>
           </div>
-          <ReportIndustryChart snapshots={snapshots} context={context} />
+          <ReportIndustryChart snapshots={snapshots} context={context} mixedIndustryAccounting={mixedIndustryAccounting} />
+          {mixedIndustryAccounting && <p className="report-note">{t("industry.mixedTrends")}</p>}
         </section>
       )}
 

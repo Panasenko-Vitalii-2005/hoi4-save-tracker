@@ -320,6 +320,104 @@ describe('hoi4-parser effective industry', () => {
     return analyze(content).by_country.find((entry) => entry.tag === tag);
   }
 
+  test('inherits the national occupation law and honors state overrides', () => {
+    const result = country(
+      `states={
+	1={ owner="AAA" buildings={ industrial_complex={ level=10 healthy_levels=8 } arms_factory={ level=10 healthy_levels=9 } dockyard={ level=2 } } }
+	2={ owner="AAA" resistance={ occupied_country_tag="BBB" compliance=0 } buildings={ industrial_complex={ level=10 } arms_factory={ level=10 } } }
+	3={ owner="AAA" resistance={ occupied_country_tag="BBB" compliance=0 } buildings={ industrial_complex={ level=4 } arms_factory={ level=4 } } }
+	4={ owner="AAA" controller="BBB" buildings={ industrial_complex={ level=6 } arms_factory={ level=6 } dockyard={ level=1 } } }
+	5={ owner="BBB" controller="AAA" buildings={ industrial_complex={ level=3 } arms_factory={ level=2 } } }
+}
+countries={
+	AAA={
+		cores={ 1 5 }
+		occupation_status={
+			occupation={ BBB={ occupation_law_list={ 3="military_governor_occupation" } } }
+			default_law="liberate_workers_occupation"
+		}
+		buildings={ industrial_complex={ level=2 } }
+		resources={ export={ lended_cic=3 } }
+	}
+	BBB={ cores={ 4 } }
+}`,
+      'AAA',
+    );
+
+    expect(result).toMatchObject({
+      militaryFactories: 30,
+      civilianFactories: 30,
+      dockyards: 3,
+      ownedCivilianFactories: 15,
+      occupiedCivilianFactories: 5,
+      tradeCivilianFactories: 3,
+      effectiveCivilianFactories: 21,
+      effectiveMilitaryFactories: 16,
+      industryEstimatesAvailable: true,
+    });
+  });
+
+  test('separates scoped dockyard assignments, zero and unreadable coverage', () => {
+    const result = analyze(`states={
+	1={ owner="AAA" buildings={ dockyard={ level=8 } } }
+	2={ owner="BBB" buildings={ dockyard={ level=3 } } }
+	3={ owner="D04" buildings={ dockyard={ level=1 } } }
+	4={ owner="DDD" buildings={ dockyard={ level=2 } } }
+}
+countries={
+	AAA={
+		production={ naval_lines={ active_factories=2 } ship_refit_lines={ active_factories=1 } }
+		unrelated={ num_used_dockyards=99 naval_lines={ active_factories=50 } }
+		strategic_navy={ num_used_dockyards=1 }
+	}
+	BBB={ production={} strategic_navy={ num_used_dockyards=0 } }
+	DDD={ production={ naval_lines={ active_factories=broken } } strategic_navy={ num_used_dockyards=0 } }
+}`);
+    const rows = Object.fromEntries(
+      result.by_country.map((row) => [row.tag, row]),
+    );
+    expect(result.industryAccountingVersion).toBe(2);
+    expect(rows.AAA).toMatchObject({
+      dockyards: 8,
+      dockyardAssignments: { production: 3, repair: 1 },
+    });
+    expect(rows.BBB).toMatchObject({
+      dockyards: 3,
+      dockyardAssignments: { production: 0, repair: 0 },
+    });
+    expect(rows.D04.dockyardAssignments).toEqual({
+      production: null,
+      repair: null,
+    });
+    expect(rows.DDD.dockyardAssignments).toEqual({
+      production: null,
+      repair: 0,
+    });
+    expect(result.totals.dockyards).toBe(14);
+    expect(result.totals.dockyardAssignments).toEqual({
+      production: null,
+      repair: null,
+    });
+  });
+
+  test('flags factory estimates when a modded occupation law has no verified coefficient', () => {
+    const result = country(
+      `states={
+	1={ owner="AAA" resistance={ occupied_country_tag="BBB" compliance=0 } buildings={ industrial_complex={ level=10 } } }
+}
+countries={
+	AAA={
+		occupation_status={ default_law="mod_unknown_occupation" }
+	}
+}`,
+      'AAA',
+    );
+    expect(result).toMatchObject({
+      civilianFactories: 10,
+      industryEstimatesAvailable: false,
+    });
+  });
+
   test('uses healthy factory levels and classifies autonomous occupation as owned', () => {
     const result = country(
       `states={

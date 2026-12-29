@@ -87,6 +87,9 @@ export function extractSeries(
   snapshots: readonly CampaignSnapshotProjection[],
   countryTag: string,
 ): MetricSeries[] {
+  const hasUpdatedIndustry = snapshots.some(
+    ({ industryAccountingVersion }) => industryAccountingVersion === 2,
+  );
   const keys: MetricKey[] = [
     { id: 'industry.effectiveMilitaryFactories', countryTag },
     { id: 'production.activeFactories', countryTag },
@@ -114,6 +117,13 @@ export function extractSeries(
       key,
       temporalKind: METRIC_REGISTRY[key.id].temporalKind,
       unit: METRIC_REGISTRY[key.id].unit,
-      observations: snapshots.map((snapshot) => observation(snapshot, key)),
+      observations: snapshots.map((snapshot) => {
+        const observed = observation(snapshot, key);
+        return key.id === 'industry.effectiveMilitaryFactories' &&
+          hasUpdatedIndustry &&
+          snapshot.industryAccountingVersion !== 2
+          ? { ...observed, status: 'missing', value: null, reason: 'legacy' }
+          : observed;
+      }),
     }));
 }

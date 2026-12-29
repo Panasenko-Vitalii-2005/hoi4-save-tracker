@@ -179,7 +179,9 @@ ${topLevelHistory(COMPLETE_SUNK_SHIP)}`;
     ${stockpile}
   }
 }`;
-    const withoutStockpile = analyzeText(`${commonPrefix}\n${country('')}`);
+    const withoutStockpile = analyzeText(
+      `${commonPrefix}\n${country('production={}')}`,
+    );
     const withStockpile = analyzeText(
       `${commonPrefix}\n${country(
         'production={ equipments={ equipment={ id={ id=1 type=70 } amount=-0.5 } } }',

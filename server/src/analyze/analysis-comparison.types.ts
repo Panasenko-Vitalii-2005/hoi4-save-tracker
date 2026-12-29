@@ -74,6 +74,7 @@ export interface AnalysisComparisonDto {
     sameAnalysis: boolean;
     campaignCompatibility: 'same' | 'different' | 'unknown';
     gameVersionCompatibility: 'same' | 'different' | 'unknown';
+    industryAccountingChanged?: boolean;
   };
   hasChanges: boolean;
   summary: {

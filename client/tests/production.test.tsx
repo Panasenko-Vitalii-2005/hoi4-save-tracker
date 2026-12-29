@@ -125,7 +125,7 @@ describe("Production country details", () => {
       ...container.querySelectorAll(".production-summary-grid > div"),
     ].find(
       (item) =>
-        item.querySelector("dt")?.textContent === "Effective MIL factories",
+        item.querySelector("dt")?.textContent === "Military factories (estimate)",
     );
     expect(summary?.querySelector("dd")?.textContent).toBe("286");
     expect(container.textContent?.split(reconciliationNote)).toHaveLength(2);
@@ -138,7 +138,7 @@ describe("Production country details", () => {
       ...container.querySelectorAll(".production-summary-grid > div"),
     ].find(
       (item) =>
-        item.querySelector("dt")?.textContent === "Effective MIL factories",
+        item.querySelector("dt")?.textContent === "Military factories (estimate)",
     );
     expect(summary?.querySelector("dd")?.textContent).toBe("—");
   });

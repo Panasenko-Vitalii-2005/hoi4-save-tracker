@@ -243,6 +243,8 @@ describe('CampaignTrendsService', () => {
     parsed.totals.effectiveMilitaryFactories = 50;
     parsed.totals.effectiveCivilianFactories = 60;
     parsed.totals.effectiveDockyards = 70;
+    parsed.totals.dockyardAssignments = { production: 65, repair: 2 };
+    parsed.industryAccountingVersion = 2;
     parsed.by_country[0].calculatedWarCasualtiesTotal = 80;
     (parsed.totals as unknown as Record<string, unknown>).aircraft = undefined;
     add(item('a', '1944.5.1', '2026-01-01T00:00:00Z'), campaignA, parsed);
@@ -256,11 +258,12 @@ describe('CampaignTrendsService', () => {
       ships: 40,
       militaryFactories: 50,
       civilianFactories: 60,
-      dockyards: 70,
+      dockyards: 67,
     });
+    expect(saved.industryAccountingVersion).toBe(2);
     expect(saved.countries[0]).toMatchObject({
       tag: 'GER',
-      metrics: { calculatedCasualties: 80 },
+      metrics: { calculatedCasualties: 80, dockyards: null },
     });
   });
 

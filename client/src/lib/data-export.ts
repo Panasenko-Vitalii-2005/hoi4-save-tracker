@@ -1,4 +1,5 @@
 import type { AnalyzeResult, CountryStats } from "@/types";
+import { industryMetricValue } from "./industry-metrics";
 import type { AnalysisComparisonDto } from "@/types/analysis-comparison";
 import type {
   CampaignTrend,
@@ -32,6 +33,7 @@ const SINGLE_COUNTRY_COLUMNS = [
   "analysisHash",
   "countryTag",
   "countryName",
+  "industryAccountingVersion",
   "effectiveMilitaryFactories",
   "effectiveCivilianFactories",
   "effectiveDockyards",
@@ -154,9 +156,10 @@ function singleCountryRow(
     analysisHash: context.analysisHash ?? null,
     countryTag: country.tag,
     countryName: countryFullName(country.tag),
-    effectiveMilitaryFactories: country.effectiveMilitaryFactories,
-    effectiveCivilianFactories: country.effectiveCivilianFactories,
-    effectiveDockyards: country.effectiveDockyards,
+    industryAccountingVersion: result.industryAccountingVersion ?? null,
+    effectiveMilitaryFactories: industryMetricValue(country, "effectiveMilitaryFactories"),
+    effectiveCivilianFactories: industryMetricValue(country, "effectiveCivilianFactories"),
+    effectiveDockyards: industryMetricValue(country, "effectiveDockyards"),
     divisions: country.divisions,
     manpowerInField: country.manpowerInField,
     aircraft: country.aircraft,
@@ -182,6 +185,7 @@ export function buildSingleSaveExport(
       analysisHash: context.analysisHash ?? null,
       gameDate: result.game_date,
       fileSizeMb: result.file_size_mb,
+      industryAccountingVersion: result.industryAccountingVersion ?? null,
     },
     totals: {
       activeCountries: result.active_countries,
@@ -189,9 +193,9 @@ export function buildSingleSaveExport(
       manpowerInField: result.totals.manpowerInField,
       aircraft: result.totals.aircraft,
       ships: result.totals.ships,
-      effectiveMilitaryFactories: result.totals.effectiveMilitaryFactories,
-      effectiveCivilianFactories: result.totals.effectiveCivilianFactories,
-      effectiveDockyards: result.totals.effectiveDockyards,
+      effectiveMilitaryFactories: industryMetricValue(result.totals, "effectiveMilitaryFactories"),
+      effectiveCivilianFactories: industryMetricValue(result.totals, "effectiveCivilianFactories"),
+      effectiveDockyards: industryMetricValue(result.totals, "effectiveDockyards"),
       recordedNavalLosses: result.navalLosses.length,
       calculatedWarCasualties:
         result.calculatedWarCasualtiesTotal ??
@@ -314,6 +318,7 @@ function campaignSnapshotRow(
     gameDate: snapshot.gameDate,
     analyzedAt: snapshot.analyzedAt,
     gameVersion: snapshot.gameVersion,
+    industryAccountingVersion: snapshot.industryAccountingVersion ?? null,
   };
   for (const metric of TREND_GLOBAL_METRICS)
     row[`global${metric.charAt(0).toUpperCase()}${metric.slice(1)}`] =
@@ -376,6 +381,7 @@ export function campaignCsv(
     "gameDate",
     "analyzedAt",
     "gameVersion",
+    "industryAccountingVersion",
     ...TREND_GLOBAL_METRICS.map(
       (metric) => `global${metric.charAt(0).toUpperCase()}${metric.slice(1)}`,
     ),

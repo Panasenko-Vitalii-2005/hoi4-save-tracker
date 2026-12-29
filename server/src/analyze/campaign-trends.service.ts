@@ -105,6 +105,9 @@ function snapshot(
     gameDate: projection.gameDate,
     analyzedAt: item.analyzedAt,
     gameVersion: projection.gameVersion,
+    ...(projection.industryAccountingVersion
+      ? { industryAccountingVersion: projection.industryAccountingVersion }
+      : {}),
     metrics: projection.metrics,
     countries: projection.countries,
   };

@@ -29,6 +29,7 @@ const country = (tag: string, fields: Partial<CountryStats> = {}): CountryStats 
   tag, divisions: 12, manpowerInField: 12000, manpowerCasualties: null, warCasualties: [],
   aircraft: 5, ships: 2, militaryFactories: 999, civilianFactories: 888, dockyards: 777,
   effectiveMilitaryFactories: 30, effectiveCivilianFactories: 40, effectiveDockyards: 8,
+  dockyardAssignments: { production: 8, repair: 0 },
   occupiedMilitaryFactories: 0, subjectMilitaryFactories: 0, effectiveOwnMilitaryFactories: 0,
   subjectCivilianFactories: 0, occupiedCivilianFactories: 0, ownedCivilianFactories: 0,
   tradeCivilianFactories: 0, shipProductionDockyards: 0, repairDockyards: 0, ...fields,
@@ -50,8 +51,12 @@ const result = (rows = countries(), gameDate = "1941.7.1"): AnalyzeResult => ({
 
 describe.each(COUNTRY_COMPARISON_METRICS)("comparison extraction: %s", (metric) => {
   test.each([17.25, 0, -2.5])("reads the exact approved field (%s)", (value) => {
-    const row = country("GER", { [metric]: value });
-    expect(comparisonMetricValue(row, metric)).toBe(value);
+    const row = metric === "effectiveDockyards"
+      ? country("GER", { dockyardAssignments: { production: value, repair: 0 } })
+      : country("GER", { [metric]: value });
+    expect(comparisonMetricValue(row, metric)).toBe(
+      metric === "effectiveDockyards" && (!Number.isInteger(value) || value < 0) ? null : value,
+    );
   });
   test.each([null, undefined, NaN, Infinity, -Infinity, "12"])("keeps %s unavailable", (value) => {
     const row = { tag: "D04", [metric]: value } as unknown as CountryStats;
@@ -190,7 +195,7 @@ describe("Country Comparison dashboard and analyzer integration", () => {
     expect(cell("effectiveMilitaryFactories", "GER")).toBe("30");
     expect(cell("effectiveCivilianFactories", "GER")).toBe("40");
     expect(cell("effectiveDockyards", "GER")).toBe("8");
-    expect(container.querySelector('th[scope="row"][title*="fallback"]')).not.toBeNull();
+    expect(container.querySelector('th[scope="row"][title*="naval production"]')).not.toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   });
   test("adds, removes and re-adds countries without duplicates and supports no selection", async () => {
@@ -255,11 +260,15 @@ describe("Country Comparison dashboard and analyzer integration", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
   test.each(COUNTRY_COMPARISON_METRICS)("keeps matrix and chart aligned for %s", async (metric) => {
-    await render([country("GER", { [metric]: 42.5 }), country("SOV", { [metric]: 0 })]);
+    const example = metric === "effectiveDockyards" ? 42 : 42.5;
+    const fields = (value: number) => metric === "effectiveDockyards"
+      ? { dockyardAssignments: { production: value, repair: 0 } }
+      : { [metric]: value };
+    await render([country("GER", fields(example)), country("SOV", fields(0))]);
     await changeSelect("Chart metric", metric);
-    expect(cell(metric, "GER")).toBe("42.5");
+    expect(cell(metric, "GER")).toBe(String(example));
     expect(cell(metric, "SOV")).toBe("0");
-    expect(chart().data[0].x).toEqual([42.5, 0]);
+    expect(chart().data[0].x).toEqual([example, 0]);
   });
   test("retains legacy countries in the matrix but excludes unavailable chart values", async () => {
     await render([country("GER", { divisions: 0 }), country("SOV", { divisions: Infinity }),

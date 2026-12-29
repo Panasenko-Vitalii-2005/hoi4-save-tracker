@@ -41,6 +41,17 @@ export function buildBriefingSections(
   const { civilian, military: militaryFactories, dockyards } = industry;
   const ownedTotal = civilian !== null && militaryFactories !== null && dockyards !== null
     ? civilian + militaryFactories + dockyards : null;
+  const capacity = [
+    ...fact(t("briefing.effectiveCivilian"), industry.effectiveCivilian),
+    ...fact(t("briefing.effectiveMilitary"), industry.effectiveMilitary),
+    ...fact(t("briefing.assignedDockyards"), industry.assignedDockyards),
+  ];
+  const physical = [
+    ...fact(t("briefing.ownedTotal"), ownedTotal),
+    ...fact(t("briefing.ownedCivilian"), civilian),
+    ...fact(t("briefing.ownedMilitary"), militaryFactories),
+    ...fact(t("briefing.ownedDockyards"), dockyards),
+  ];
   const resourceFacts = snapshot.resources.flatMap((resource) => {
     const values: FactValues = [];
     if (resource.balance !== null) {
@@ -63,15 +74,11 @@ export function buildBriefingSections(
       ...fact(t("briefing.version"), snapshot.gameVersion),
     ] }],
     industry: [
-      { facts: [
-        ...fact(t("briefing.ownedTotal"), ownedTotal),
-        ...fact(t("briefing.ownedCivilian"), civilian),
-        ...fact(t("briefing.ownedMilitary"), militaryFactories),
-        ...fact(t("briefing.ownedDockyards"), dockyards),
-      ] },
+      { facts: capacity, notes: industry.legacyEstimates &&
+          (industry.effectiveMilitary !== null || industry.effectiveCivilian !== null)
+        ? [t("industry.legacyEstimates")] : [] },
+      { facts: detailed || !capacity.length ? physical : [] },
       ...(detailed ? [{ facts: [
-        ...fact(t("briefing.effectiveCivilian"), industry.effectiveCivilian),
-        ...fact(t("briefing.effectiveMilitary"), industry.effectiveMilitary),
         ...fact(t("briefing.shipProduction"), industry.shipProduction),
         ...fact(t("briefing.shipRepair"), industry.shipRepair),
       ] }] : []),

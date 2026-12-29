@@ -32,6 +32,7 @@ const country = (tag: string, value = 12): CountryStats => ({
   tag, manpowerInField: value, divisions: value, aircraft: value, ships: value,
   militaryFactories: 999, civilianFactories: 888, dockyards: 777,
   effectiveMilitaryFactories: value, effectiveCivilianFactories: value, effectiveDockyards: value,
+  dockyardAssignments: { production: value, repair: 0 },
   manpowerCasualties: null, warCasualties: [], occupiedMilitaryFactories: 0,
   subjectMilitaryFactories: 0, effectiveOwnMilitaryFactories: 0, subjectCivilianFactories: 0,
   occupiedCivilianFactories: 0, ownedCivilianFactories: 0, tradeCivilianFactories: 0,
@@ -73,17 +74,21 @@ describe("Package A Overview regressions", () => {
     "all seven numeric columns distinguish %s from unavailable", async value => {
       const row = country("GER");
       for (const col of columns) Object.assign(row, { [col]: value });
+      row.dockyardAssignments = { production: typeof value === "number" ? value : null, repair: 0 };
       Object.freeze(row);
       await render([row]);
       const cells = [...container.querySelectorAll(".analyzer-table tbody td")].slice(1);
       const expected = typeof value === "number" && Number.isFinite(value) ? value.toLocaleString() : "—";
-      expect(cells.map(cell => cell.textContent)).toEqual(columns.map(() => expected));
+      const assigned = typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+        ? value.toLocaleString() : "—";
+      expect(cells.map(cell => cell.textContent)).toEqual([...columns.slice(0, -1).map(() => expected), assigned]);
       expect(fetch).not.toHaveBeenCalled();
     },
   );
   test("absent numeric properties stay unavailable", async () => {
     const row = country("GER");
     for (const col of columns) delete (row as Partial<CountryStats>)[col];
+    delete row.dockyardAssignments;
     await render([row]);
     expect([...container.querySelectorAll(".analyzer-table tbody td")].slice(1)
       .map(cell => cell.textContent)).toEqual(columns.map(() => "—"));

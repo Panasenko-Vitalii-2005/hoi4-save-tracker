@@ -133,15 +133,20 @@ describe('Analysis comparison', () => {
     expect(numericDiff(-Number.MAX_VALUE, Number.MAX_VALUE).delta).toBeNull();
   });
 
-  test('compares final industry, not physical buildings or ownership components', () => {
+  test('compares factory estimates and confirmed dockyard assignments', () => {
     const row = compare(
-      result(),
+      result({
+        by_country: [
+          country('GER', { dockyardAssignments: { production: 2, repair: 1 } }),
+        ],
+      }),
       result({
         by_country: [
           country('GER', {
             effectiveMilitaryFactories: 9,
             effectiveCivilianFactories: 2,
-            effectiveDockyards: 0,
+            effectiveDockyards: 9,
+            dockyardAssignments: { production: 0, repair: 0 },
           }),
         ],
       }),
@@ -153,6 +158,32 @@ describe('Analysis comparison', () => {
     });
     expect(row.effectiveCivilianFactories.delta).toBe(-3);
     expect(row.effectiveDockyards.delta).toBe(-3);
+  });
+
+  test('keeps legacy estimates readable and suppresses factory deltas across methods', () => {
+    const comparison = compare(
+      result(),
+      result({
+        industryAccountingVersion: 2,
+        by_country: [
+          country('GER', {
+            effectiveCivilianFactories: 9,
+            dockyardAssignments: { production: 0, repair: 0 },
+          }),
+        ],
+      }),
+    );
+    expect(comparison.context.industryAccountingChanged).toBe(true);
+    expect(comparison.countries[0].effectiveCivilianFactories).toEqual({
+      before: 5,
+      after: 9,
+      delta: null,
+    });
+    expect(comparison.countries[0].effectiveDockyards).toEqual({
+      before: null,
+      after: 0,
+      delta: null,
+    });
   });
 
   test('preserves count, manpower and calculated bilateral casualty semantics', () => {

@@ -23,6 +23,8 @@ export interface BriefingSnapshot {
     dockyards: number | null;
     effectiveCivilian: number | null;
     effectiveMilitary: number | null;
+    assignedDockyards: number | null;
+    legacyEstimates: boolean;
     shipProduction: number | null;
     shipRepair: number | null;
   };

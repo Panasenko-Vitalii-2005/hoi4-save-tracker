@@ -8,6 +8,7 @@ import {
   type SingleSaveExportContext,
 } from "@/lib/data-export";
 import { useAppTranslation } from "@/i18n";
+import { industryMetricValue } from "@/lib/industry-metrics";
 import { countryFullName } from "@/lib/utils";
 import { ReportMetric, ReportShell } from "./ReportShell";
 import {
@@ -139,22 +140,19 @@ export function SingleSaveReport({
           <ReportMetric
             label={t("report.single.militaryFactories")}
             value={formatReportNumber(
-              playerCountry?.effectiveMilitaryFactories ??
-                result.totals.effectiveMilitaryFactories,
+              industryMetricValue(playerCountry ?? result.totals, "effectiveMilitaryFactories"),
             )}
           />
           <ReportMetric
             label={t("report.single.civilianFactories")}
             value={formatReportNumber(
-              playerCountry?.effectiveCivilianFactories ??
-                result.totals.effectiveCivilianFactories,
+              industryMetricValue(playerCountry ?? result.totals, "effectiveCivilianFactories"),
             )}
           />
           <ReportMetric
             label={t("report.single.dockyards")}
             value={formatReportNumber(
-              playerCountry?.effectiveDockyards ??
-                result.totals.effectiveDockyards,
+              industryMetricValue(playerCountry ?? result.totals, "effectiveDockyards"),
             )}
           />
         </div>
@@ -243,10 +241,10 @@ export function SingleSaveReport({
                   <td className="num">{formatReportNumber(country.aircraft)}</td>
                   <td className="num">{formatReportNumber(country.ships)}</td>
                   <td className="num">
-                    {formatReportNumber(country.effectiveMilitaryFactories)}
+                    {formatReportNumber(industryMetricValue(country, "effectiveMilitaryFactories"))}
                   </td>
                   <td className="num">
-                    {formatReportNumber(country.effectiveCivilianFactories)}
+                    {formatReportNumber(industryMetricValue(country, "effectiveCivilianFactories"))}
                   </td>
                   <td className="num">
                     {formatReportNumber(country.effectiveDockyards)}

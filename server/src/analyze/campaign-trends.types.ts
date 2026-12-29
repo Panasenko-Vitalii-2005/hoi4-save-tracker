@@ -32,6 +32,7 @@ export interface CampaignTrendSnapshot {
   gameDate: string;
   analyzedAt: string;
   gameVersion: string | null;
+  industryAccountingVersion?: 2;
   metrics: CampaignTrendMetrics;
   countries: CampaignTrendCountry[];
 }

@@ -56,6 +56,7 @@ import {
   type AnalysisFailure,
 } from "@/lib/analysis-error";
 import { isAnalyzeResult } from "@/lib/analyze-result";
+import { estimatedFactoryTotal, industryMetricValue } from "@/lib/industry-metrics";
 import { ExportControls } from "@/components/ui/ExportControls";
 import {
   buildSingleSaveExport,
@@ -121,7 +122,8 @@ function formatOverviewNumber(value: number | null | undefined): string {
   return value != null && Number.isFinite(value) ? value.toLocaleString() : "—";
 }
 
-type SortCol = keyof CountryStats;
+type SortCol = "tag" | "manpowerInField" | "divisions" | "aircraft" | "ships" |
+  "effectiveMilitaryFactories" | "effectiveCivilianFactories" | "effectiveDockyards";
 type AnalysisView = AnalysisSection | "economy" | "country-comparison" | "campaign-briefing";
 
 const ANALYZER_TABS = [
@@ -976,20 +978,21 @@ export function AnalyzerTab({
           countryFullName(r.tag).toUpperCase().includes(filterUpper),
       ),
     ].sort((a, b) => {
-      const va = a[sortCol] ?? 0,
-        vb = b[sortCol] ?? 0;
       if (sortCol === "tag") {
         const na = countryFullName(String(a.tag));
         const nb = countryFullName(String(b.tag));
         return sortAsc ? na.localeCompare(nb) : nb.localeCompare(na);
       }
-      if (typeof va === "string")
-        return sortAsc
-          ? va.localeCompare(String(vb))
-          : String(vb).localeCompare(va);
-      return sortAsc
-        ? (va as number) - (vb as number)
-        : (vb as number) - (va as number);
+      if (sortCol === "effectiveMilitaryFactories" || sortCol === "effectiveCivilianFactories" || sortCol === "effectiveDockyards") {
+        const va = industryMetricValue(a, sortCol);
+        const vb = industryMetricValue(b, sortCol);
+        if (va === null) return vb === null ? 0 : 1;
+        if (vb === null) return -1;
+        return sortAsc ? va - vb : vb - va;
+      }
+      const va = a[sortCol] ?? 0;
+      const vb = b[sortCol] ?? 0;
+      return sortAsc ? va - vb : vb - va;
     });
   }, [result, sortCol, sortAsc, filter]);
 
@@ -1021,15 +1024,13 @@ export function AnalyzerTab({
       [...(result?.by_country ?? [])]
         .filter(
           (r) =>
-            r.effectiveMilitaryFactories > 0 ||
-            r.effectiveCivilianFactories > 0 ||
-            r.effectiveDockyards > 0,
+            (industryMetricValue(r, "effectiveMilitaryFactories") ?? 0) > 0 ||
+            (industryMetricValue(r, "effectiveCivilianFactories") ?? 0) > 0 ||
+            (industryMetricValue(r, "effectiveDockyards") ?? 0) > 0,
         )
         .sort(
           (a, b) =>
-            b.effectiveMilitaryFactories +
-            b.effectiveCivilianFactories -
-            (a.effectiveMilitaryFactories + a.effectiveCivilianFactories),
+            (estimatedFactoryTotal(b) ?? -1) - (estimatedFactoryTotal(a) ?? -1),
         )
         .slice(0, 25),
     [result],
@@ -1043,7 +1044,9 @@ export function AnalyzerTab({
     [industryLabels],
   );
 
-  const topIndustry = useMemo(() => industryRows.slice(0, 10), [industryRows]);
+  const topIndustry = useMemo(() => industryRows.filter((row) =>
+    (estimatedFactoryTotal(row) ?? 0) > 0,
+  ).slice(0, 10), [industryRows]);
   const topNavy = useMemo(
     () =>
       [...(result?.by_country ?? [])]
@@ -1095,20 +1098,18 @@ export function AnalyzerTab({
   const prevTotals = prevResult?.totals;
   const diffTotals = useMemo(() => {
     if (!result || !prevTotals) return null;
+    const previousIndustry = estimatedFactoryTotal(prevTotals);
+    const currentIndustry = estimatedFactoryTotal(result.totals);
     return {
-      industry:
-        result.totals.effectiveMilitaryFactories +
-        result.totals.effectiveCivilianFactories +
-        result.totals.effectiveDockyards -
-        (prevTotals.effectiveMilitaryFactories +
-          prevTotals.effectiveCivilianFactories +
-          prevTotals.effectiveDockyards),
+      industry: previousIndustry !== null && currentIndustry !== null &&
+        result.industryAccountingVersion === prevResult?.industryAccountingVersion
+        ? currentIndustry - previousIndustry : null,
       ships: result.totals.ships - prevTotals.ships,
       aircraft: result.totals.aircraft - prevTotals.aircraft,
       manpowerInField:
         result.totals.manpowerInField - prevTotals.manpowerInField,
     };
-  }, [result, prevTotals]);
+  }, [result, prevTotals, prevResult?.industryAccountingVersion]);
 
   const renderDelta = (value: number) =>
     `${value >= 0 ? "+" : ""}${value.toLocaleString()}`;
@@ -1133,17 +1134,22 @@ export function AnalyzerTab({
       },
       {
         label: t("analysis.overview.warIndustryCard"),
-        value: result.totals.effectiveMilitaryFactories.toLocaleString(),
-        sub: t("analysis.overview.industrySummary", { mil: result.totals.effectiveMilitaryFactories, civ: result.totals.effectiveCivilianFactories, dockyards: result.totals.effectiveDockyards }),
+        value: formatOverviewNumber(industryMetricValue(result.totals, "effectiveMilitaryFactories")),
+        sub: t("analysis.overview.industrySummary", {
+          civ: formatOverviewNumber(industryMetricValue(result.totals, "effectiveCivilianFactories")),
+          dockyards: formatOverviewNumber(industryMetricValue(result.totals, "effectiveDockyards")),
+        }),
       },
     ];
     if (diffTotals) {
-      cards.push(
-        {
-          label: "Industry Δ",
+      if (diffTotals.industry !== null) {
+        cards.push({
+          label: t("industry.factoryDelta"),
           value: renderDelta(diffTotals.industry),
           sub: "vs previous save",
-        },
+        });
+      }
+      cards.push(
         {
           label: `${t("analysis.overview.ships")} Δ`,
           value: renderDelta(diffTotals.ships),
@@ -1180,10 +1186,11 @@ export function AnalyzerTab({
   );
 
   const selectedProductionEffectiveMilitaryFactories = useMemo(
-    () =>
+    () => industryMetricValue(
       result?.by_country.find(
         ({ tag }) => tag === productionCountryTag,
-      )?.effectiveMilitaryFactories ?? null,
+      ), "effectiveMilitaryFactories",
+    ),
     [productionCountryTag, result],
   );
 
@@ -1614,6 +1621,7 @@ export function AnalyzerTab({
               <h2>{t("analysis.overview.warIndustry")}</h2>
               <div className="micro-copy">
                 {t("analysis.overview.industryBreakdown")}
+                {result.industryAccountingVersion !== 2 && ` ${t("industry.legacyEstimates")}`}
               </div>
             </div>
             <Suspense fallback={<div style={{ minHeight: 360 }}>{t("analysis.overview.loading")}</div>}>
@@ -1625,7 +1633,7 @@ export function AnalyzerTab({
                     name: t("analysis.overview.militaryFactoriesShort"),
                     x: [...industryRows]
                       .reverse()
-                      .map((r) => r.effectiveMilitaryFactories),
+                      .map((r) => industryMetricValue(r, "effectiveMilitaryFactories")),
                     y: industryY,
                     marker: { color: "#d94f2b", opacity: 0.85 },
                     hovertemplate:
@@ -1638,7 +1646,7 @@ export function AnalyzerTab({
                     name: t("analysis.overview.civilianFactoriesShort"),
                     x: [...industryRows]
                       .reverse()
-                      .map((r) => r.effectiveCivilianFactories),
+                      .map((r) => industryMetricValue(r, "effectiveCivilianFactories")),
                     y: industryY,
                     marker: { color: "#0b7a75", opacity: 0.85 },
                     hovertemplate:
@@ -1649,7 +1657,7 @@ export function AnalyzerTab({
                     type: "bar",
                     orientation: "h",
                     name: t("analysis.overview.dockyards"),
-                    x: [...industryRows].reverse().map((r) => r.effectiveDockyards),
+                    x: [...industryRows].reverse().map((r) => industryMetricValue(r, "effectiveDockyards")),
                     y: industryY,
                     marker: { color: "#7a8898", opacity: 0.85 },
                     hovertemplate:
@@ -1659,7 +1667,7 @@ export function AnalyzerTab({
                 ]}
                 layout={{
                   ...BASE,
-                  barmode: "stack",
+                  barmode: "group",
                   margin: { l: 160, r: 20, t: 8, b: 40 },
                   legend: { orientation: "h", y: 1.08 },
                   xaxis: { title: t("analysis.overview.count"), gridcolor: "rgba(23,34,38,0.08)" },
@@ -1703,14 +1711,7 @@ export function AnalyzerTab({
                       {
                         type: "bar",
                         orientation: "h",
-                        x: topIndustry
-                          .map(
-                            (r) =>
-                              r.effectiveMilitaryFactories +
-                              r.effectiveCivilianFactories +
-                              r.effectiveDockyards,
-                          )
-                          .reverse(),
+                        x: topIndustry.map(estimatedFactoryTotal).reverse(),
                         y: topIndustry
                           .map((r) => countryFullName(r.tag))
                           .reverse(),
@@ -2131,13 +2132,13 @@ export function AnalyzerTab({
                       <td>{formatOverviewNumber(r.aircraft)}</td>
                       <td>{formatOverviewNumber(r.ships)}</td>
                       <td>
-                        {formatOverviewNumber(r.effectiveMilitaryFactories)}
+                        {formatOverviewNumber(industryMetricValue(r, "effectiveMilitaryFactories"))}
                       </td>
                       <td>
-                        {formatOverviewNumber(r.effectiveCivilianFactories)}
+                        {formatOverviewNumber(industryMetricValue(r, "effectiveCivilianFactories"))}
                       </td>
                       <td>
-                        {formatOverviewNumber(r.effectiveDockyards)}
+                        {formatOverviewNumber(industryMetricValue(r, "effectiveDockyards"))}
                       </td>
                     </tr>
                   ))}

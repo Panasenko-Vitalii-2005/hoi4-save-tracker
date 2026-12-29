@@ -1,6 +1,12 @@
 import { enIntelligence } from "./intelligence";
 
 export const en = {
+  industry: {
+    factoryDelta: "Factory estimate change",
+    legacyEstimates: "Factory estimates use the earlier calculation rules for this analysis.",
+    mixedComparison: "These saves use different factory estimation rules. Both estimates are shown and their difference is unavailable.",
+    mixedTrends: "This history contains different factory estimation rules. Factory estimates appear as individual points.",
+  },
   briefing: {
     title: "Campaign Briefing",
     eyebrow: "Single save",
@@ -30,10 +36,11 @@ export const en = {
     tag: "Country tag",
     date: "Game date",
     version: "Game version",
-    ownedTotal: "Total owned industry (buildings)",
-    ownedCivilian: "Owned civilian factories",
-    ownedMilitary: "Owned military factories",
-    ownedDockyards: "Owned dockyards",
+    ownedTotal: "Total physical industry in owned states (building levels)",
+    ownedCivilian: "Civilian factories in owned states (building levels)",
+    ownedMilitary: "Military factories in owned states (building levels)",
+    ownedDockyards: "Dockyards in owned states (building levels)",
+    assignedDockyards: "Assigned dockyards (production, refit and repair)",
     effectiveCivilian: "Effective civilian factories (analysis estimate)",
     effectiveMilitary: "Effective military factories (analysis estimate)",
     shipProduction: "Dockyards assigned to ship production and refit",
@@ -97,16 +104,16 @@ export const en = {
     metrics: {
       manpowerInField: "Land manpower in field",
       divisions: "Divisions",
-      effectiveMilitaryFactories: "Effective military factories",
-      effectiveCivilianFactories: "Effective civilian factories",
-      effectiveDockyards: "Effective dockyards",
+      effectiveMilitaryFactories: "Military factories (estimate)",
+      effectiveCivilianFactories: "Civilian factories (estimate)",
+      effectiveDockyards: "Assigned dockyards",
     },
     explanations: {
       manpowerInField: "Saved manpower deployed in land forces, attributed by the manpower record's country tag. This is not available or recruitable manpower.",
       divisions: "The application's existing division count for this country; command hierarchy memberships are not counted again.",
       effectiveMilitaryFactories: "The application's existing effective military-factory aggregate, preserving its healthy-industry, occupation, subject and other contribution rules.",
       effectiveCivilianFactories: "The application's existing effective civilian-factory aggregate, including its industry and trade adjustments. This is not free construction capacity.",
-      effectiveDockyards: "Follows the application's existing effective-dockyard calculation: active naval production, refit and repair dockyards, with a fallback to physical owned dockyards when no positive runtime total is available.",
+      effectiveDockyards: "Saved dockyard assignments for naval production, refit and repairs. Coverage depends on the fields present in the save.",
     },
   },
   privacy: {
@@ -290,17 +297,17 @@ export const en = {
       divisions: "Divisions",
       aircraft: "Aircraft",
       ships: "Ships",
-      militaryFactories: "Military factories",
-      civilianFactories: "Civilian factories",
-      dockyards: "Dockyards",
+      militaryFactories: "Military factories (estimate)",
+      civilianFactories: "Civilian factories (estimate)",
+      dockyards: "Assigned dockyards",
       activeCountries: "Active countries",
       gameDate: "Game date",
       totalManpower: "Total manpower",
-      warIndustryCard: "War industry",
+      warIndustryCard: "Military factories (estimate)",
       statesOwned: "states with an owner",
       fileSize: "{{size}} MB file",
       divisionsCount: "{{count}} divisions",
-      industrySummary: "{{mil}} mil fac · {{civ}} civ · {{dockyards}} dockyards",
+      industrySummary: "{{civ}} civilian (est.) · {{dockyards}} dockyards assigned",
       topTen: "Top 10",
       count: "Count",
       total: "Total",
@@ -308,9 +315,9 @@ export const en = {
       manpowerMetric: "Land manpower in field",
       aircraftMetric: "Aircraft",
       shipsMetric: "Ships",
-      militaryFactoriesShort: "Mil. factories",
-      civilianFactoriesShort: "Civ. factories",
-      totalIndustry: "Total industry",
+      militaryFactoriesShort: "Mil. factories (est.)",
+      civilianFactoriesShort: "Civ. factories (est.)",
+      totalIndustry: "Civilian and military factories (estimate)",
       deployedManpower: "Land manpower in field",
       topDeployedManpower: "Top 10 by deployed land personnel",
       equipment: "Equipment",
@@ -326,7 +333,7 @@ export const en = {
       showingCountries: "{{shown}} of {{total}}",
       showEquipment: "Show Equipment",
       hideEquipment: "Hide Equipment",
-      industryBreakdown: "Military / Civilian factories & Dockyards",
+      industryBreakdown: "Civilian and military factory estimates. Dockyards show saved assignments.",
       thematicLeaders: "Industry, navy, air, deployed land personnel and equipment leaders",
     },
     errors: {
@@ -629,7 +636,7 @@ export const en = {
     damaged: "Damaged",
     shortageLines: "Lines with positive saved need",
     perDay: "{{value}} / day",
-    effectiveMil: "Effective MIL factories",
+    effectiveMil: "Military factories (estimate)",
   },
   fielded: {
     tab: "Equipment",
@@ -873,16 +880,16 @@ export const en = {
       "divisions": "Divisions",
       "aircraft": "Aircraft",
       "ships": "Ships",
-      "effectiveMilitaryFactories": "Effective military factories",
-      "effectiveCivilianFactories": "Effective civilian factories",
-      "effectiveDockyards": "Effective dockyards"
+      "effectiveMilitaryFactories": "Military factories (estimate)",
+      "effectiveCivilianFactories": "Civilian factories (estimate)",
+      "effectiveDockyards": "Assigned dockyards"
     }
   },
   compare: {
     selectedUnavailable: "A selected result is no longer available. Choose another analysis.",
     label: "Compare saves", eyebrow: "Saved analysis comparison", title: "Compare Saves", unavailable: "Comparison options unavailable", unavailableBody: "Recent analyses could not be loaded. Existing saved data has not been changed.", loadingOptions: "Loading comparison options…", reading: "Reading saved analyses.", needTwo: "Analyze at least two saves before comparing campaign snapshots.", needOneMore: "One saved analysis is ready. Analyze one more save to compare changes.", analyzeAnother: "Analyze Another Save", subtitle: "Compare two saved world snapshots.", semantics: "All values show the difference Target − Base.", base: "Base", target: "Target", select: "Select an analysis", noSave: "No save selected", swap: "Swap", swapAria: "Swap base and target analyses", comparing: "Comparing…", action: "Compare", loading: "Loading saved analyses for comparison…",
     results: "Comparison results", completed: "Completed comparison", viewReport: "View Report", exportCompleted: "Export completed comparison", direction: "Comparison direction", context: "Comparison context", sameAnalysis: "Base and Target are the same saved analysis.", sameDate: "Base and Target have the same game date.", targetEarlier: "Target save is earlier than Base save. Changes are still calculated as Target − Base.", sameCampaign: "Same campaign", differentCampaign: "These saves appear to belong to different campaigns. The comparison is still a raw Target − Base snapshot difference.", campaignUnknown: "Campaign relationship unknown", differentVersion: "These saves use different game versions. Snapshot differences remain Target − Base.", noDifferences: "No differences in compared metrics.", globalSummary: "Global change summary", changedOnly: "Changed only", allCountries: "All countries", countryFilter: "Country change filter", searchCountries: "Search countries", searchPlaceholder: "Search countries...", sortHint: "Metric sorts use the absolute size of each change.", sortBy: "Sort countries by", largestChange: "Largest change", countryName: "Country name", largestFirst: "Largest first", smallestFirst: "Smallest first", sortCountryAsc: "Current order Z to A; sort country names A to Z", sortCountryDesc: "Current order A to Z; sort country names Z to A", sortSmallest: "Current order largest first; sort smallest absolute changes first", sortLargest: "Current order smallest first; sort largest absolute changes first", noCountries: "No countries match these filters.", countryTable: "Country comparison table", tag: "Tag", sortMetric: "Sort by {{metric}}", targetOnly: "Target only", baseOnly: "Base only", countryDetail: "Country Detail", presentTarget: "Present only in Target", presentBase: "Present only in Base", breakdown: "Detailed breakdown", metric: "Metric", change: "Change", selectCountryChanges: "Select a country to inspect changes.", about: "About changes", valuesSemantics: "Values show Target − Base snapshot differences.", positive: "Positive", negative: "Negative", targetHigher: "Target higher", targetLower: "Target lower", noChange: "No change", unavailableValue: "N/A", valueUnavailable: "Unavailable", targetHigherBy: "Target higher by {{value}}", targetLowerBy: "Target lower by {{value}}", casualtyCaveat: "Calculated casualty changes compare cumulative snapshot values; they do not prove casualties occurred during the selected interval. Recorded naval losses are event-count snapshot differences and do not prove those losses occurred strictly between the selected saves.",
-    metrics: { activeCountries: "Active countries", divisions: "Divisions", manpower: "Manpower in field", aircraft: "Aircraft", ships: "Ships", navalLosses: "Recorded naval losses", militaryFactories: "Military factories", civilianFactories: "Civilian factories", dockyards: "Dockyards", calculatedCasualties: "Calculated casualties" },
+    metrics: { activeCountries: "Active countries", divisions: "Divisions", manpower: "Manpower in field", aircraft: "Aircraft", ships: "Ships", navalLosses: "Recorded naval losses", militaryFactories: "Military factories (estimate)", civilianFactories: "Civilian factories (estimate)", dockyards: "Assigned dockyards", calculatedCasualties: "Calculated casualties" },
     equipment: { title: "Equipment & production", aria: "Equipment and production comparison", semantics: "Exact equipment definitions · Target − Base snapshot comparison", select: "Select a country to inspect equipment and production changes.", empty: "No comparable stockpile or military production definitions were found for this country.", changesFor: "Equipment and production changes for {{country}}", definition: "Equipment definition", stockpileBalance: "National stockpile balance", factorySlots: "Active production factory slots", rate: "Saved-derived production rate / day", unknownDefinition: "Unknown equipment definition", unknownRawDefinition: "Unknown definition", stockpile: "Stockpile", production: "Production", known: "Known {{value}}", incomplete: "Incomplete", note: "Stockpile values are signed national balances. Production rates are derived from saved speed / cost, not verified realized output. Changes compare saved-derived rates; incomplete rates have no calculated delta. Factory slots do not necessarily reconcile with effective MIL." },
   },
   report: {
@@ -915,13 +922,13 @@ export const en = {
       "manpower": "Manpower",
       "mil": "MIL",
       "civ": "CIV",
-      "dockyards": "Dockyards",
-      "militaryFactories": "Military factories",
-      "civilianFactories": "Civilian factories"
+      "dockyards": "Assigned dockyards",
+      "militaryFactories": "Military factories (estimate)",
+      "civilianFactories": "Civilian factories (estimate)"
     },
     actions: "Report actions", back: "Back", print: "Print", export: "Export report data", footer: "Generated from stored HOI4 save-analysis data. Missing values remain unavailable rather than being treated as zero.", exact: "Exact: {{value}}",
     campaign: {
-      eyebrow: "Campaign report", campaignSuffix: "{{country}} Campaign", known: "Known Campaign", legacy: "Legacy Campaign", globalScope: "Global campaign", analyzedSaves: "{{count}} analyzed saves", scope: "Report scope: {{scope}}", campaignId: "Campaign {{id}}", summary: "Campaign summary", summaryText: "Across {{count}} analyzed saves, military factories changed from {{first}} to {{latest}} ({{change}}). Values are direct observations from stored snapshots.", storedHistory: "Stored history", overview: "Campaign Overview", snapshots: "Analyzed snapshots", firstSnapshot: "First snapshot", latestSnapshot: "Latest snapshot", scopeLabel: "Scope", firstLatest: "First and latest observations", growth: "Growth Summary", metric: "Metric", first: "First", latest: "Latest", netChange: "Net change", rawIndustry: "Raw industry values", chart: "Campaign Chart", observedIndustry: "Observed industry snapshots", chartCaption: "Raw values; missing snapshots remain gaps.", chartAria: "Industry chart across {{count}} snapshots. Maximum displayed value {{maximum}}.", observations: "Deterministic observations", milestones: "Observed Milestones", highestMilitary: "Highest observed military factories", highestManpower: "Highest observed manpower", highestDivisions: "Highest observed divisions", unavailable: "Unavailable", milestoneValue: "{{date}} · {{value}}", note: "Maxima are the highest values observed in analyzed snapshots. They do not imply historical events between saves."
+      eyebrow: "Campaign report", campaignSuffix: "{{country}} Campaign", known: "Known Campaign", legacy: "Legacy Campaign", globalScope: "Global campaign", analyzedSaves: "{{count}} analyzed saves", scope: "Report scope: {{scope}}", campaignId: "Campaign {{id}}", summary: "Campaign summary", summaryText: "Across {{count}} analyzed saves, the military factory estimate changed from {{first}} to {{latest}} ({{change}}). Values come from stored analyses.", storedHistory: "Stored history", overview: "Campaign Overview", snapshots: "Analyzed snapshots", firstSnapshot: "First snapshot", latestSnapshot: "Latest snapshot", scopeLabel: "Scope", firstLatest: "First and latest observations", growth: "Growth Summary", metric: "Metric", first: "First", latest: "Latest", netChange: "Net change", rawIndustry: "Raw industry values", chart: "Campaign Chart", observedIndustry: "Observed industry snapshots", chartCaption: "Raw values; missing snapshots remain gaps.", chartAria: "Industry chart across {{count}} snapshots. Maximum displayed value {{maximum}}.", observations: "Deterministic observations", milestones: "Observed Milestones", highestMilitary: "Highest observed military factories", highestManpower: "Highest observed manpower", highestDivisions: "Highest observed divisions", unavailable: "Unavailable", milestoneValue: "{{date}} · {{value}}", note: "Maxima are the highest values observed in analyzed snapshots. They do not imply historical events between saves."
     }
   },
   share: {
@@ -1065,9 +1072,9 @@ export const en = {
       aircraft: "Aircraft",
       ships: "Ships",
       activeCountries: "Active countries",
-      militaryFactories: "Military factories",
-      civilianFactories: "Civilian factories",
-      dockyards: "Dockyards",
+      militaryFactories: "Military factories (estimate)",
+      civilianFactories: "Civilian factories (estimate)",
+      dockyards: "Assigned dockyards",
       calculatedCasualties: "Calculated casualties",
       stockpileBalance: "Stockpile balance",
       activeFactories: "Active factory slots",

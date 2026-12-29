@@ -154,6 +154,8 @@ export interface CountryStats {
 
   shipProductionDockyards: number;
   repairDockyards: number;
+  dockyardAssignments?: { production: number | null; repair: number | null };
+  industryEstimatesAvailable?: boolean;
   effectiveDockyards: number;
 }
 
@@ -509,6 +511,7 @@ export interface AnalyzeResult {
   game_date: string;
   gameVersion?: string;
   stateIndustryAvailable?: boolean;
+  industryAccountingVersion?: 2;
   rulingIdeologies?: Partial<Record<string, RulingIdeology>>;
   file_size_mb: number;
   parse_seconds: number;

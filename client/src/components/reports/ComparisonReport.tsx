@@ -38,9 +38,9 @@ const COUNTRY_METRICS: readonly {
   short: string;
   compact?: boolean;
 }[] = [
-  { key: "effectiveMilitaryFactories", label: "Military factories", short: "MIL" },
-  { key: "effectiveCivilianFactories", label: "Civilian factories", short: "CIV" },
-  { key: "effectiveDockyards", label: "Dockyards", short: "Docks" },
+  { key: "effectiveMilitaryFactories", label: "Military factories (estimate)", short: "MIL (est.)" },
+  { key: "effectiveCivilianFactories", label: "Civilian factories (estimate)", short: "CIV (est.)" },
+  { key: "effectiveDockyards", label: "Assigned dockyards", short: "Assigned docks" },
   { key: "divisions", label: "Divisions", short: "Divisions" },
   { key: "manpowerInField", label: "Manpower in field", short: "Manpower", compact: true },
   { key: "ships", label: "Ships", short: "Ships" },
@@ -273,6 +273,9 @@ export function ComparisonReport({
           <li>
             Game-version relationship: {data.context.gameVersionCompatibility}.
           </li>
+          {data.context.industryAccountingChanged && (
+            <li>Factory estimates use different calculation rules. The factory deltas are unavailable.</li>
+          )}
           <li>
             Calculated casualty differences compare cumulative snapshot values;
             they do not prove casualties occurred during this interval.

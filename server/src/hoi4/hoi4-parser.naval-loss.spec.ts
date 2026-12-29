@@ -250,6 +250,8 @@ describe('analyzeSave naval-loss integration', () => {
       effectiveDockyards: 0,
       shipProductionDockyards: 0,
       repairDockyards: 0,
+      dockyardAssignments: { production: null, repair: null },
+      industryEstimatesAvailable: false,
       occupiedMilitaryFactories: 0,
       subjectMilitaryFactories: 0,
       subjectCivilianFactories: 0,

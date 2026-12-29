@@ -254,8 +254,8 @@ describe("Campaign Trends", () => {
     expect(text()).toContain("Нормированные значения показывают относительное изменение");
     expect(traces().map(({ name }) => name)).toEqual([
       "Личный состав в войсках",
-      "Военные заводы",
-      "Гражданские фабрики",
+      "Военные заводы (оценка)",
+      "Гражданские фабрики (оценка)",
     ]);
     expect(traces()[0].hovertemplate).toContain("Дата: %{customdata[2]}");
     expect(traces()[0].hovertemplate).toContain("Снимок: %{customdata[1]}");
@@ -447,14 +447,14 @@ describe("Campaign Trends", () => {
     await render();
     await choose(select("Preset"), "Industry Growth");
     expect(traces().map(({ name }) => name)).toEqual([
-      "Military factories",
-      "Civilian factories",
-      "Dockyards",
+      "Military factories (estimate)",
+      "Civilian factories (estimate)",
+      "Assigned dockyards",
     ]);
-    await toggle(checkbox("Dockyards"));
+    await toggle(checkbox("Assigned dockyards"));
     expect(traces().map(({ name }) => name)).toEqual([
-      "Military factories",
-      "Civilian factories",
+      "Military factories (estimate)",
+      "Civilian factories (estimate)",
     ]);
   });
 

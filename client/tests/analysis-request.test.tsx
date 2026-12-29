@@ -273,9 +273,9 @@ describe("analysis request lifecycle", () => {
       .join(" ");
     expect(plotPayload).toContain("Самолёты");
     expect(plotPayload).toContain("Корабли");
-    expect(plotPayload).toContain("Военные заводы");
-    expect(plotPayload).toContain("Гражданские фабрики");
-    expect(plotPayload).toContain("Верфи");
+    expect(plotPayload).toContain("Воен. заводы (оценка)");
+    expect(plotPayload).toContain("Гражд. фабрики (оценка)");
+    expect(plotPayload).toContain("Задействованные верфи");
 
     const showEquipment = [...container.querySelectorAll("button")].find(
       (candidate) => candidate.textContent === "Показать оснащение",

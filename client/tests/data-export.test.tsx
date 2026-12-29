@@ -16,6 +16,7 @@ import {
 
 const analyzed = {
   game_date: "1944.5.1",
+  industryAccountingVersion: 2,
   file_size_mb: 104,
   active_countries: 96,
   totals: {
@@ -36,7 +37,8 @@ const analyzed = {
       ships: 80,
       effectiveMilitaryFactories: 286,
       effectiveCivilianFactories: 228,
-      effectiveDockyards: 39,
+      effectiveDockyards: 99,
+      dockyardAssignments: { production: 37, repair: 2 },
       calculatedWarCasualtiesTotal: 10_578_996,
     },
   ],
@@ -183,7 +185,8 @@ describe("data export", () => {
     const csv = singleSaveCsv(analyzed, { fileName: "autosave_100_temp.hoi4" });
     expect(csv).toContain("effectiveMilitaryFactories");
     expect(csv).toContain("autosave_100_temp.hoi4");
-    expect(csv).toContain("GER,Germany,286,228,39");
+    expect(csv).toContain("GER,Germany,2,286,228,39");
+    expect(value.totals.effectiveDockyards).toBeNull();
   });
 
   test("exports the existing comparison with Target minus Base semantics", () => {

@@ -2,6 +2,7 @@ import type { AnalyzeResult, CountryDivisionSummary } from "@/types";
 import { ECONOMY_RESOURCES } from "@/types/economy";
 import { countryFullName } from "@/lib/utils";
 import { getKnownEquipmentDefinitionName } from "@/lib/equipmentNames";
+import { industryMetricValue } from "@/lib/industry-metrics";
 import type { BriefingSnapshot } from "./model";
 
 const COUNTRY_TAG = /^[A-Z][A-Z0-9]{2}$/;
@@ -95,10 +96,16 @@ export function extractBriefingSnapshot(
       civilian: count(stats?.civilianFactories, hasStateIndustry),
       military: count(stats?.militaryFactories, hasStateIndustry),
       dockyards: count(stats?.dockyards, hasStateIndustry),
-      effectiveCivilian: count(stats?.effectiveCivilianFactories),
-      effectiveMilitary: count(stats?.effectiveMilitaryFactories),
-      shipProduction: count(stats?.shipProductionDockyards),
-      shipRepair: count(stats?.repairDockyards),
+      effectiveCivilian: industryMetricValue(stats, "effectiveCivilianFactories"),
+      effectiveMilitary: industryMetricValue(stats, "effectiveMilitaryFactories"),
+      assignedDockyards: industryMetricValue(stats, "effectiveDockyards"),
+      legacyEstimates: result.industryAccountingVersion !== 2,
+      shipProduction: stats?.dockyardAssignments
+        ? count(stats.dockyardAssignments.production, true)
+        : count(stats?.shipProductionDockyards),
+      shipRepair: stats?.dockyardAssignments
+        ? count(stats.dockyardAssignments.repair, true)
+        : count(stats?.repairDockyards),
     },
     military: {
       divisions: count(land?.divisionCount, true) ?? count(stats?.divisions),

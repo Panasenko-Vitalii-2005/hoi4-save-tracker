@@ -15,7 +15,9 @@ import { seedCsrfCookie } from "./auth-fixture";
 import { CAMPAIGN_BRIEFING_SAVE } from "./fixtures/campaign-briefing.fixture";
 import { installUploadXhr, UploadXhr } from "./xhr-fixture";
 
-vi.mock("react-plotly.js", () => ({ default: () => null }));
+vi.mock("react-plotly.js", () => ({
+  default: ({ data }: { data: unknown }) => <div data-traces={JSON.stringify(data)} />,
+}));
 
 function analyzeFixture(): AnalyzeResult {
   const directory = mkdtempSync(join(tmpdir(), "hoi4-briefing-"));
@@ -55,10 +57,9 @@ describe("Campaign Briefing from an analyzed save", () => {
 
       ## Industry
 
-      - Total owned industry (buildings) — 16
-      - Owned civilian factories — 8
-      - Owned military factories — 6
-      - Owned dockyards — 2
+      - Effective civilian factories (analysis estimate) — 8
+      - Effective military factories (analysis estimate) — 6
+      - Assigned dockyards (production, refit and repair) — 2
 
       ## Military
 
@@ -119,7 +120,8 @@ describe("Campaign Briefing from an analyzed save", () => {
 
   test("preserves measured zeroes and ignores missing or partial aggregates", () => {
     const english = renderBriefing(result, "ENG", "detailed").markdown;
-    expect(english).toContain("Owned military factories — 0");
+    expect(english).toContain("Military factories in owned states (building levels) — 0");
+    expect(english).not.toContain("Assigned dockyards");
     expect(english).toContain("Current personnel in recorded divisions (people) — 0");
     expect(english).toContain("Division staffing (current ÷ required) — 0%");
     expect(english).not.toContain("Aircraft counted");
@@ -237,6 +239,28 @@ describe("Campaign Briefing tab", () => {
     await act(async () => { await i18n.changeLanguage("ru"); });
     expect(preview.value).toContain("# Сводка кампании");
     expect(copy.textContent).toBe("Скопировать сводку");
+  });
+
+  test("shares War Industry estimates and assignments while keeping physical buildings in Detailed", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    await renderAnalyzer(result);
+    const warIndustry = [...container.querySelectorAll("section")]
+      .find((section) => section.querySelector("h2")?.textContent === "War Industry")!;
+    const traces = await vi.waitFor(() => {
+      const plot = warIndustry.querySelector("[data-traces]");
+      expect(plot).not.toBeNull();
+      return JSON.parse(plot!.getAttribute("data-traces")!) as Array<{ x: number[]; text: string[] }>;
+    });
+    expect(traces.map(({ x, text }) => x[text.indexOf("Germany")])).toEqual([6, 8, 2]);
+    await clickBriefingTab();
+    const panel = container.querySelector(".campaign-briefing")!;
+    const preview = panel.querySelector("textarea")!;
+    expect(preview.value).toContain("Effective military factories (analysis estimate) — 6");
+    expect(preview.value).toContain("Effective civilian factories (analysis estimate) — 8");
+    expect(preview.value).toContain("Assigned dockyards (production, refit and repair) — 2");
+    expect(preview.value).not.toContain("in owned states");
+    await select(panel.querySelectorAll("select")[1], "detailed");
+    expect(preview.value).toContain("Dockyards in owned states (building levels) — 3");
   });
 
   test("selects the Markdown when clipboard access fails and disables copy for empty selections", async () => {

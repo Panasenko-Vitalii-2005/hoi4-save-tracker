@@ -256,6 +256,20 @@ describe("analysis reports", () => {
     expect(container.textContent).not.toContain("normalized");
   });
 
+  test("keeps mixed factory methods separate in campaign reports", async () => {
+    const mixed = structuredClone(campaign);
+    mixed.snapshots[2].industryAccountingVersion = 2;
+    await act(async () => root.render(
+      <CampaignReport campaign={mixed} context={{ scope: "global" }} onBack={() => undefined} />,
+    ));
+    expect(container.textContent).toContain("Factory estimates appear as individual points.");
+    const factories = [...container.querySelectorAll(".report-change-table tbody tr")]
+      .find((row) => row.textContent?.includes("Military factories (estimate)"))!;
+    expect(factories.lastElementChild?.textContent).toBe("—");
+    expect(container.querySelectorAll(".report-chart circle.mil")).toHaveLength(3);
+    expect(container.querySelector(".report-chart polyline.mil")).toBeNull();
+  });
+
   test("localizes the Campaign Report body, chart legend, and accessible chart text in Russian", async () => {
     await i18n.changeLanguage("ru");
     await act(async () =>

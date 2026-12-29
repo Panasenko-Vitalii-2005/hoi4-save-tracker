@@ -1,5 +1,6 @@
 import type { CountryStats } from "@/types";
 import { getCountryDisplayName } from "./countryNames";
+import { industryMetricValue } from "./industry-metrics";
 
 export const COUNTRY_COMPARISON_LIMIT = 8;
 export const COUNTRY_COMPARISON_METRICS = [
@@ -29,6 +30,9 @@ export function comparisonMetricValue(
   country: Partial<CountryStats> | null | undefined,
   metric: CountryComparisonMetric,
 ): number | null {
+  if (metric !== "manpowerInField" && metric !== "divisions") {
+    return industryMetricValue(country, metric);
+  }
   const value = country?.[metric];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }

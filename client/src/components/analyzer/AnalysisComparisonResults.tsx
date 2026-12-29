@@ -343,6 +343,11 @@ export function AnalysisComparisonResults({
               {t("compare.differentVersion")}
             </p>
           )}
+          {data.context.industryAccountingChanged && (
+            <p className="comparison-context-warning" role="status">
+              {t("industry.mixedComparison")}
+            </p>
+          )}
         </div>
       )}
       {!data.hasChanges && (
