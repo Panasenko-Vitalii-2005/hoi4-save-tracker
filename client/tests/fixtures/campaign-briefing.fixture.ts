@@ -70,3 +70,12 @@ countries={
 }
 air_wing_pool={ air_wings={ tag="GER" count=145 } }
 `;
+
+export const CAMPAIGN_BRIEFING_TARGET_SAVE = CAMPAIGN_BRIEFING_SAVE
+  .replace("1941.6.22.12", "1941.7.2.12")
+  .replace("arms_factory={ level=6 }", "arms_factory={ level=9 }")
+  .replace("tag=\"GER\" value=8000", "tag=\"GER\" value=9000")
+  .replace("steel=7.25", "steel=13.5")
+  .replace("amount=-12.5", "amount=5")
+  .replace("count=145", "count=175")
+  .replace("ship={ id={ id=72 type=42 } }", "ship={ id={ id=72 type=42 } } ship={ id={ id=73 type=42 } }");

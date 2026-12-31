@@ -41,7 +41,7 @@ export function briefingCountryTags(result: AnalyzeResult): string[] {
 function extractDivisionManpower(
   summary: CountryDivisionSummary | undefined,
 ): BriefingSnapshot["manpower"]["divisions"] {
-  if (!summary?.divisions.length || summary.divisionCount !== summary.divisions.length) {
+  if (!summary?.divisions?.length || summary.divisionCount !== summary.divisions.length) {
     return { current: null, required: null, missing: null };
   }
   // The aggregate sums skip missing values, so show a total only with coverage.
@@ -130,7 +130,7 @@ export function extractBriefingSnapshot(
     stockpile: {
       entries,
       otherDefinitions,
-      unresolvedEntries: stockpile?.unresolvedVariants.filter(({ amount }) => finite(amount) !== null).length ?? 0,
+      unresolvedEntries: stockpile?.unresolvedVariants?.filter(({ amount }) => finite(amount) !== null).length ?? 0,
     },
   };
 }

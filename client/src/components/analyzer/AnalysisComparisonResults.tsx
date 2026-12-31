@@ -18,6 +18,7 @@ import {
 import { EquipmentProductionComparisonPanel } from "./EquipmentProductionComparisonPanel";
 import { EconomyComparisonPanel } from "./EconomyComparisonPanel";
 import { ChangeHighlights } from "./ChangeHighlights";
+import { ComparativeBriefing } from "./ComparativeBriefing";
 
 type CountryMetricKey = keyof Omit<
   CountryComparison,
@@ -183,12 +184,14 @@ export function AnalysisComparisonResults({
   baseName,
   targetName,
   showContext = true,
+  briefingAvailable = true,
   onViewReport,
 }: {
   data: AnalysisComparisonDto;
   baseName: string;
   targetName: string;
   showContext?: boolean;
+  briefingAvailable?: boolean;
   onViewReport: () => void;
 }) {
   const { t } = useTranslation();
@@ -356,6 +359,13 @@ export function AnalysisComparisonResults({
         </p>
       )}
       <ChangeHighlights data={data} />
+      {briefingAvailable && (
+        <ComparativeBriefing
+          key={`${data.baseHash}:${data.targetHash}`}
+          data={data}
+          preferredCountryTag={selected?.tag ?? null}
+        />
+      )}
       <div className="comparison-summary" aria-label={t("compare.globalSummary")}>
         {GLOBAL_COLUMNS.map(({ key, labelKey, compact }) => (
           <SummaryCard

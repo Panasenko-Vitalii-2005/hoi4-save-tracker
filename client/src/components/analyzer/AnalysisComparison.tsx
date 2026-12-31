@@ -414,6 +414,7 @@ export function AnalysisComparison({
         <AnalysisComparisonResults
           {...completed}
           showContext={completedMatchesSelection}
+          briefingAvailable={completedMatchesSelection && !!base && !!target && !loading}
           onViewReport={() => setReportOpen(true)}
         />
       )}

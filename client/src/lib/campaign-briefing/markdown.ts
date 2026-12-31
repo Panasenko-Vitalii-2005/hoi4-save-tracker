@@ -1,7 +1,7 @@
-import { BRIEFING_SECTIONS, type BriefingOptions, type BriefingSnapshot, type BriefingTranslate } from "./model";
+import { BRIEFING_SECTIONS, type BriefingOptions, type BriefingSectionId, type BriefingSnapshot, type BriefingTranslate } from "./model";
 import { buildBriefingSections, type FactValue } from "./sections";
 
-function briefingValueFormatter(locale: string): (value: FactValue) => string {
+export function briefingValueFormatter(locale: string): (value: FactValue) => string {
   const ordinary = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
   const small = new Intl.NumberFormat(locale, { maximumSignificantDigits: 2 });
   const tiny = new Intl.NumberFormat(locale, { notation: "scientific", maximumSignificantDigits: 2 });
@@ -41,7 +41,7 @@ export function formatCampaignBriefing(
   locale: string,
 ) {
   const sections = buildBriefingSections(snapshot, mode, t);
-  const unavailableSections = [];
+  const unavailableSections: BriefingSectionId[] = [];
   const blocks = [];
   const formatValue = briefingValueFormatter(locale);
 

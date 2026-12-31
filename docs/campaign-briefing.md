@@ -58,3 +58,46 @@ The clipboard export uses validated tags, dates and versions, numeric fields and
 The [integration snapshot](../client/tests/campaign-briefing.test.tsx) contains the full generated Compact Markdown for the synthetic save.
 
 See [Industrial metrics](industrial-metrics.md) for definitions and the Soviet control save acceptance steps.
+
+## Comparative Campaign Briefing (V2)
+
+Open **Save Analyzer → Compare Saves**, run a comparison, then expand **Comparative Campaign Briefing** in the results. Choose a country, detail level and categories. The initial country follows the comparison selection. The briefing picker includes countries found in either saved analysis. Dates, interval, country and comparison context accompany the selected categories.
+
+Compact includes effective factories, assigned dockyards, divisions, aircraft, ships, personnel, staffing, resource balances and up to five named equipment balances. Equipment is ranked by the greatest absolute magnitude across its two balances and their difference. Detailed adds physical industry, separate dockyard assignments, required personnel and shortfalls, saved resource-ledger contributions and all named equipment balances. Physical industry is also available in Compact when capacity figures are missing or factory estimation rules differ.
+
+| Case | Markdown behavior |
+| --- | --- |
+| Reverse order, same date or unknown date | Columns keep the selected Base and Target order. Changes use Target − Base. The interval is the unsigned difference between validated calendar dates. Same dates have a zero-day interval. With an unrecognized date, the interval is unavailable. |
+| Missing data, legacy coverage or country in only one analysis | Known values are shown on their own side. N/A marks missing values and inapplicable changes. Legacy zeroes without evidence of coverage are treated as unavailable. |
+| Zero baseline | The change in original units is available when both values are known. Relative change requires a positive baseline and nonnegative target. |
+| Staffing | The displayed values are current ÷ required personnel, with complete coverage and positive required personnel. Changes are in percentage points. |
+| Different factory estimation rules | The two estimates are displayed with no calculated difference. Dockyard assignments and physical industry use their existing metrics. |
+| Signed resource and stockpile balances | Differences use the original units. Stockpile values are matched by exact equipment definition using Save Comparison. An absent definition has an unavailable balance. A negative stockpile balance marks a deficit in the saved data. Production, consumption and losses require independent data. |
+
+The briefing loads the two authorized saved results when expanded and generates Markdown in the browser. Dates, rounded values and standard catalog labels are exported. The export excludes analysis hashes, file names, paths, raw equipment definitions and free-form save text. Country and equipment labels use the standard catalogs in English and Russian. Unmapped countries show their validated country tag. Equipment without a standard name is counted among the omitted entries.
+
+### Local acceptance for V2
+
+1. Start the local development stack with `docker compose up --build` and sign in at [localhost:8081](http://localhost:8081).
+2. Create the two synthetic saves from the repository root with Node 22 and PowerShell. The script prints the temporary directory containing the files.
+
+   ```powershell
+   @'
+   import { mkdtempSync, writeFileSync } from "node:fs";
+   import { tmpdir } from "node:os";
+   import { join } from "node:path";
+   import { CAMPAIGN_BRIEFING_SAVE, CAMPAIGN_BRIEFING_TARGET_SAVE } from "./client/tests/fixtures/campaign-briefing.fixture.ts";
+
+   const directory = mkdtempSync(join(tmpdir(), "hoi4-briefing-v2-"));
+   writeFileSync(join(directory, "briefing-base.hoi4"), CAMPAIGN_BRIEFING_SAVE);
+   writeFileSync(join(directory, "briefing-target.hoi4"), CAMPAIGN_BRIEFING_TARGET_SAVE);
+   console.log(directory);
+   '@ | node --disable-warning=ExperimentalWarning --input-type=module
+   ```
+
+3. Analyze both files. In **Compare Saves**, select `briefing-base.hoi4` as Base and `briefing-target.hoi4` as Target, then click **Compare**. Open the briefing and select Germany. Check the 10-day interval, military factories `6 → 9` with `+3` and `+50%`, aircraft `145 → 175`, ships `1 → 2`, and division staffing `≈88.89% → 100%` with `≈+11.11 pp`. Check steel `-2.75 → 3.5` and support equipment `-12.5 → 5`. Their relative changes should be N/A.
+4. Switch to **Detailed**. Check physical industry `17 → 20`, personnel shortfall `1,000 → 0` and the towed artillery row `0 → 0`. Disable Industry and confirm its heading and rows disappear. Change the country and interface language, then copy and paste the Markdown into a text editor. It should match the preview and exclude the save filenames.
+5. Swap the saves and compare again. Check that the interval stays at 10 days, the chronology warning appears and the military-factory change becomes `−3`. Compare the same save against itself and check the zero-day interval and same-analysis note.
+6. Open either save through **Recent Analyses** and check the existing single-save **Campaign Briefing** tab and copy action.
+
+Run the automated coverage from `client` with `npm test -- tests/comparative-briefing.test.tsx tests/campaign-briefing.test.tsx tests/analysis-comparison.test.tsx tests/change-highlights.test.tsx`.

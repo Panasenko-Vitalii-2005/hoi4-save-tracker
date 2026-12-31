@@ -68,6 +68,21 @@
   font: 0.875rem/1.6 "IBM Plex Mono", monospace;
 }
 
+.comparative-briefing {
+  margin-block: 16px;
+}
+
+.comparative-briefing > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding-block: 8px;
+  width: fit-content;
+}
+
+.comparative-briefing[open] > summary {
+  margin-bottom: 8px;
+}
+
 @media (max-width: 680px) {
   .campaign-briefing {
     grid-template-columns: minmax(0, 1fr);

@@ -8,9 +8,9 @@ export const BRIEFING_SECTIONS = [
 export type BriefingSectionId = (typeof BRIEFING_SECTIONS)[number];
 export type BriefingMode = "compact" | "detailed";
 
-export interface BriefingOptions {
+export interface BriefingOptions<Section extends string = BriefingSectionId> {
   mode: BriefingMode;
-  sections: readonly BriefingSectionId[];
+  sections: readonly Section[];
 }
 
 export interface BriefingSnapshot {

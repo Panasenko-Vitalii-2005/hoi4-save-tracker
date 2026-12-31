@@ -1,4 +1,5 @@
 import type { AnalysisComparisonDto, NumericDiff } from "@/types/analysis-comparison";
+import { relativeChangePercent } from "./snapshot-change";
 
 // Selection heuristics, not strategic valuations or minimum change cutoffs.
 // Aircraft exist only in the global summary. Other metrics use country rows,
@@ -66,12 +67,11 @@ export function selectChangeHighlights(
     const absolute = Math.min(magnitude / scale, 10);
     // Floor the baseline at the metric scale and cap the relative bonus at 1.
     const relative = Math.min(magnitude / Math.max(diff.before, scale), 1);
-    const percentage = diff.before > 0 ? (diff.delta / diff.before) * 100 : null;
     result.candidates.push({
       id: JSON.stringify([metric, countryTag]), metric,
       labelKey: `changeHighlights.metrics.${metric}`,
       countryTag, before: diff.before, after: diff.after, delta: diff.delta,
-      percentage: finite(percentage) ? percentage : null,
+      percentage: relativeChangePercent(diff.before, diff.after, diff.delta),
       direction: diff.delta > 0 ? "increase" : "decrease",
       transition: diff.before === 0 ? "from_zero" : diff.after === 0 ? "to_zero" : null,
       ranking: { scale, absolute, relative, score: absolute + relative },

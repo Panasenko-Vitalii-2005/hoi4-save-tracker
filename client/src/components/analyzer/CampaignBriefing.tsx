@@ -4,7 +4,7 @@ import type { AnalyzeResult } from "@/types";
 import { formatCountryDisplayName, resolvePreferredCountryTag } from "@/lib/utils";
 import { briefingCountryTags, extractBriefingSnapshot } from "@/lib/campaign-briefing/extract";
 import { formatCampaignBriefing } from "@/lib/campaign-briefing/markdown";
-import { BRIEFING_SECTIONS, type BriefingMode, type BriefingSectionId } from "@/lib/campaign-briefing/model";
+import { BRIEFING_SECTIONS, type BriefingMode, type BriefingOptions, type BriefingTranslate } from "@/lib/campaign-briefing/model";
 import "./CampaignBriefing.css";
 
 export function CampaignBriefing({
@@ -14,23 +14,46 @@ export function CampaignBriefing({
   result: AnalyzeResult;
   preferredCountryTag?: string | null;
 }) {
+  const tags = useMemo(() => briefingCountryTags(result), [result]);
+  return (
+    <BriefingEditor
+      tags={tags}
+      preferredCountryTag={preferredCountryTag ?? result.by_country[0]?.tag}
+      sectionIds={BRIEFING_SECTIONS}
+      sectionLabel={(id) => `briefing.sections.${id}`}
+      build={(tag, options, t, locale) => {
+        const snapshot = extractBriefingSnapshot(result, tag);
+        return snapshot ? formatCampaignBriefing(snapshot, options, t, locale) : null;
+      }}
+    />
+  );
+}
+
+export function BriefingEditor<Section extends string>({
+  tags, preferredCountryTag, sectionIds, sectionLabel, build,
+  countryLabel = formatCountryDisplayName,
+  noCountries = "briefing.noCountries",
+}: {
+  tags: readonly string[];
+  preferredCountryTag?: string | null;
+  sectionIds: readonly Section[];
+  sectionLabel: (id: Section) => string;
+  countryLabel?: (tag: string) => string;
+  noCountries?: string;
+  build: (tag: string, options: BriefingOptions<Section>, t: BriefingTranslate, locale: string) =>
+    { markdown: string; unavailableSections: readonly Section[] } | null;
+}) {
   const { t, i18n } = useAppTranslation();
   const locale = appLocale(i18n.language);
   const previewId = useId();
   const preview = useRef<HTMLTextAreaElement>(null);
-  const tags = useMemo(() => briefingCountryTags(result), [result]);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [mode, setMode] = useState<BriefingMode>("compact");
-  const [sections, setSections] = useState<readonly BriefingSectionId[]>(BRIEFING_SECTIONS);
+  const [sections, setSections] = useState<readonly Section[]>(sectionIds);
   const [feedback, setFeedback] = useState<{ markdown: string; message: "copied" | "copyFailed" } | null>(null);
-  const tag = resolvePreferredCountryTag(
-    tags,
-    selectedTag ?? preferredCountryTag ?? result.by_country[0]?.tag,
-  );
-  const snapshot = useMemo(() => tag ? extractBriefingSnapshot(result, tag) : null, [result, tag]);
-  const briefing = useMemo(() => snapshot
-    ? formatCampaignBriefing(snapshot, { mode, sections }, t, locale)
-    : null, [locale, mode, sections, snapshot, t]);
+  const tag = resolvePreferredCountryTag(tags, selectedTag ?? preferredCountryTag);
+  const briefing = useMemo(() => tag ? build(tag, { mode, sections }, t, locale) : null,
+    [build, locale, mode, sections, tag, t]);
   const markdown = briefing?.markdown ?? "";
 
   async function copyBriefing() {
@@ -47,7 +70,7 @@ export function CampaignBriefing({
     }
   }
 
-  if (!tag) return <div className="panel campaign-briefing"><p>{t("briefing.noCountries")}</p></div>;
+  if (!tag) return <div className="panel campaign-briefing"><p>{t(noCountries)}</p></div>;
 
   return (
     <div className="panel campaign-briefing">
@@ -59,7 +82,7 @@ export function CampaignBriefing({
             setFeedback(null);
           }}>
             {tags.map((countryTag) => (
-              <option key={countryTag} value={countryTag}>{formatCountryDisplayName(countryTag)}</option>
+              <option key={countryTag} value={countryTag}>{countryLabel(countryTag)}</option>
             ))}
           </select>
         </label>
@@ -75,14 +98,14 @@ export function CampaignBriefing({
         </label>
         <fieldset className="campaign-briefing-sections">
           <legend>{t("briefing.sectionPicker")}</legend>
-          {BRIEFING_SECTIONS.map((id) => (
+          {sectionIds.map((id) => (
             <label key={id}>
               <input type="checkbox" checked={sections.includes(id)} onChange={({ target }) => {
                 const checked = target.checked;
                 setSections((previous) => checked ? [...previous, id] : previous.filter((item) => item !== id));
                 setFeedback(null);
               }} />
-              {t(`briefing.sections.${id}`)}
+              {t(sectionLabel(id))}
             </label>
           ))}
         </fieldset>
@@ -101,7 +124,7 @@ export function CampaignBriefing({
         )}
         {markdown && !!briefing?.unavailableSections.length && (
           <p className="micro-copy">
-            {t("briefing.unavailable")} — {briefing.unavailableSections.map((id) => t(`briefing.sections.${id}`)).join(", ")}
+            {t("briefing.unavailable")} — {briefing.unavailableSections.map((id) => t(sectionLabel(id))).join(", ")}
           </p>
         )}
         <div role="status" aria-atomic="true" className="micro-copy">
