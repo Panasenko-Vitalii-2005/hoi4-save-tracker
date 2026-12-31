@@ -7,17 +7,17 @@ import type { BriefingSnapshot } from "./model";
 const COUNTRY_TAG = /^[A-Z][A-Z0-9]{2}$/;
 const VERSION = /^\d{1,6}(?:\.\d{1,6}){1,3}$/;
 const GAME_DATE = /^\d{1,4}\.(?:0?[1-9]|1[0-2])\.(?:0?[1-9]|[12]\d|3[01])$/;
-const IDEOLOGIES = ["communism", "democratic", "fascism", "neutrality"] as const;
+export const BRIEFING_IDEOLOGIES = ["communism", "democratic", "fascism", "neutrality"] as const;
 
-function compareText(left: string, right: string): number {
+export function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function finite(value: number | null | undefined): number | null {
+export function finite(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function count(value: number | null | undefined, allowZero = false): number | null {
+export function count(value: number | null | undefined, allowZero = false): number | null {
   return value != null && Number.isSafeInteger(value) && value >= (allowZero ? 0 : 1)
     ? value
     : null;
@@ -35,6 +35,21 @@ export function briefingCountryTags(result: AnalyzeResult): string[] {
     ...(result.economy?.countrySummaries.map(({ countryTag }) => countryTag) ?? []),
     ...Object.keys(result.rulingIdeologies ?? {}),
   ].filter((tag) => safeMatch(tag, COUNTRY_TAG)))].sort(compareText);
+}
+
+export function briefingContext(result: AnalyzeResult) {
+  return {
+    date: safeMatch(result.game_date, GAME_DATE) ? result.game_date : null,
+    gameVersion: safeMatch(result.gameVersion, VERSION) ? result.gameVersion : null,
+  };
+}
+
+export function hasPhysicalIndustry(result: AnalyzeResult): boolean {
+  // Legacy CountryStats uses zero for missing fields. Positive world physical
+  // counts establish that states were read in results without the coverage flag.
+  return result.stateIndustryAvailable ?? [
+    result.totals.civilianFactories, result.totals.militaryFactories, result.totals.dockyards,
+  ].some((value) => count(value) !== null);
 }
 
 function extractDivisionManpower(
@@ -67,11 +82,7 @@ export function extractBriefingSnapshot(
   const ideology = result.rulingIdeologies?.[tag];
   if (!stats && !land && !economy && !stockpile && !ideology) return null;
 
-  // Legacy CountryStats uses zero for missing fields. Positive world physical
-  // counts establish that states were read in results without the coverage flag.
-  const hasStateIndustry = result.stateIndustryAvailable ?? [
-    result.totals.civilianFactories, result.totals.militaryFactories, result.totals.dockyards,
-  ].some((value) => count(value) !== null);
+  const hasStateIndustry = hasPhysicalIndustry(result);
 
   const entries: BriefingSnapshot["stockpile"]["entries"] = [];
   let otherDefinitions = 0;
@@ -88,8 +99,7 @@ export function extractBriefingSnapshot(
 
   return {
     countryTag: tag,
-    date: safeMatch(result.game_date, GAME_DATE) ? result.game_date : null,
-    gameVersion: safeMatch(result.gameVersion, VERSION) ? result.gameVersion : null,
+    ...briefingContext(result),
     industry: {
       civilian: count(stats?.civilianFactories, hasStateIndustry),
       military: count(stats?.militaryFactories, hasStateIndustry),
@@ -114,7 +124,7 @@ export function extractBriefingSnapshot(
       recordedByContributor: count(stats?.manpowerInField),
       divisions: extractDivisionManpower(land),
     },
-    ideology: ideology && IDEOLOGIES.includes(ideology) ? ideology : null,
+    ideology: ideology && BRIEFING_IDEOLOGIES.includes(ideology) ? ideology : null,
     resources: ECONOMY_RESOURCES.flatMap((resource) => {
       const row = economy?.resources.find((item) => item.resource === resource);
       return row ? [{

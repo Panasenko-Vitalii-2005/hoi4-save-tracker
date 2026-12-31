@@ -101,3 +101,55 @@ The briefing loads the two authorized saved results when expanded and generates 
 6. Open either save through **Recent Analyses** and check the existing single-save **Campaign Briefing** tab and copy action.
 
 Run the automated coverage from `client` with `npm test -- tests/comparative-briefing.test.tsx tests/campaign-briefing.test.tsx tests/analysis-comparison.test.tsx tests/change-highlights.test.tsx`.
+
+## Global World Briefing (V3)
+
+Open **Save Analyzer → Campaign Briefing** for a single analysis and choose **World** under **Briefing scope**. The tab defaults to **Country**. World opens in **Compact** mode with **Top 5** countries per ranking and all categories selected. You can choose **Top 10** or **Top 20**, toggle categories, and switch to **Detailed**. Detailed adds physical industry and division personnel rankings, the staffing numerator and denominator, full coverage counts, and more equipment types. Scope switches preserve each editor's settings while the tab is open. Copy exports exactly the preview in the current English or Russian interface language.
+
+| Metric | World calculation and coverage |
+| --- | --- |
+| Campaign context and recorded countries | Validated in-game date and version. The country denominator is the union of distinct validated tags from country, structured division, economy, stockpile and ideology data. These tags describe recorded entities, including dynamic tags and any non-sovereign entities the analysis records. |
+| Physical industry | Sum of observed civilian, military and dockyard building levels by state owner, including damaged levels. These are three separate totals. Zero is supported when the result confirms state-industry coverage, or when an older result has positive world building levels. |
+| Effective factories | The same per-country civilian and military estimates as War Industry. They can include occupation, subject and trade adjustments. World omits a capacity sum because country credits can overlap. Earlier results with an unversioned method are identified as legacy. An unsupported accounting version leaves estimate rankings unavailable. |
+| Assigned dockyards | Sum of national construction, refit and repair assignments when both assignment components are known. A zero must be supported by structured assignments. The shared projection can recover positive legacy assignment values. It excludes the physical dockyard fallback. |
+| Divisions | Counts structured records from countries whose listed records match the summary count. The country denominator includes recorded tags with missing or incomplete lists. The legacy division count is excluded to avoid overlap. A repeated typed division reference counts once worldwide. Repeated references across country scopes exclude the affected countries from the land rankings. Records without a usable reference count as individual occurrences because their identity cannot be checked. |
+| Current, required, shortfall and staffing | Personnel totals sum independently known per-division fields. Shortfall is the sum of individual saved-analysis shortfalls, so a surplus in one division does not offset a shortfall in another. Staffing is the sum of current personnel divided by the sum of required personnel over the same divisions with both fields known, with a positive denominator. Repeated records contribute a field only if their copies agree. Land rankings use the enclosing country, including its listed expeditionary divisions. Personnel rankings require complete coverage for that metric within the country. The contributor-country manpower aggregate is excluded because it overlaps the division records. |
+| Aircraft and ships | Positive recorded aircraft counts in air wings and ship counts in task forces. The world counts also include the analyzer's unattributed bucket where present. Only attributed country counts appear in rankings. A zero for these legacy fields has unknown coverage. |
+| Ruling ideology | Counts by recognized base-game ruling ideology, with a separate count for unavailable or unrecognized data. |
+| Resource balances | Per-resource rankings for positive and negative serialized national balances. Explicit zeroes count toward coverage. A missing ledger entry is unavailable. World does not net surpluses against deficits. |
+| Equipment balances | Signed national stockpile totals grouped by exact equipment definition and rendered with shared catalog labels. Missing definitions are unavailable for that country. Explicit zeroes count toward coverage. Unknown catalog definitions and unresolved entries are counted as omissions. |
+
+**Country coverage** gives the number of tags with usable values out of the recorded tags. **Division coverage** gives the number of usable records out of the divisions included in the structured world division count. Coverage below the denominator means a subtotal or an incomplete ranking. Compact shows partial coverage and Detailed also shows full coverage. Metrics with no usable values show **Unavailable**. Where Global overview is selected, it shows aggregates from the selected metric categories. With the overview deselected, those aggregates appear in their respective categories.
+
+Country rankings sort by value descending, with negative balances ranked from most negative to least negative. Equal values use ascending country tag order. Positive and negative equipment types are ranked separately by the largest national magnitude for that sign, using the equipment definition as the tie-breaker. Each sign shows up to 5 types in Compact and 12 in Detailed, with the selected country limit applied within each type. Type counts beyond the cap are reported. Sorting uses the underlying values before locale-specific rounding.
+
+Saved resource and stockpile balances describe the recorded snapshot. Production, consumption, losses and live shortages need separate validated fields. Current wars, factions, diplomatic relationships and capitulation status are unavailable in the structured result. A future extension would need validated sources for those fields, reliable air and naval zero coverage, and richer information about missing division records. Rankings describe individual metrics without inferring alliances, military effectiveness or outcomes.
+
+World runs in the browser from the open authorized result without additional requests. It projects the result when World is first opened and reuses the projection for mode, ranking, category and locale changes. The output uses calendar/version fields, validated country tags, catalog labels and numeric aggregates. Save filenames, paths, account data, hashes, raw definition keys, division references and free-form names are excluded. Rankings have a fixed upper bound even for large late-game saves.
+
+### Local acceptance for V3
+
+1. Start the development stack with `docker compose up --build` from the repository root. Open [localhost:8081](http://localhost:8081) and sign in or register a local test account.
+2. From the repository root, generate two synthetic saves with PowerShell and Node 22. The script prints the temporary directory containing the files.
+
+   ```powershell
+   @'
+   import { mkdtempSync, writeFileSync } from "node:fs";
+   import { tmpdir } from "node:os";
+   import { join } from "node:path";
+   import { CAMPAIGN_BRIEFING_SAVE, CAMPAIGN_BRIEFING_WORLD_RANKED_SAVE } from "./client/tests/fixtures/campaign-briefing.fixture.ts";
+
+   const directory = mkdtempSync(join(tmpdir(), "hoi4-briefing-v3-"));
+   writeFileSync(join(directory, "briefing-world.hoi4"), CAMPAIGN_BRIEFING_SAVE);
+   writeFileSync(join(directory, "briefing-world-ranked.hoi4"), CAMPAIGN_BRIEFING_WORLD_RANKED_SAVE);
+   console.log(directory);
+   '@ | node --disable-warning=ExperimentalWarning --input-type=module
+   ```
+
+3. In **Save Analyzer**, analyze `briefing-world.hoi4`. Open **Campaign Briefing**, confirm the initial Country preview, and then choose **World**. Check Compact, Top 5 and all categories. Verify date `1941.6.22`, version `1.19.2.0`, and 2 recorded countries.
+4. Verify 13 civilian, 6 military and 3 dockyard building levels, and 2 assigned dockyards with `1 / 2` country coverage. Check Germany's estimates of 8 civilian and 6 military factories in the rankings. Verify 2 divisions, 8,000 current personnel, 10,200 required, 2,200 shortfall, `≈78.43%` staffing, 145 aircraft and 1 ship. Check the distributions of 1 democratic and 1 fascist country, steel `-2.75`, explicitly zero rubber, German Infantry Equipment I `≈4,250.13`, and Support Equipment `-12.5`.
+5. Switch to **Detailed** and verify that the land personnel rankings, physical industry rankings and staffing fraction `8,000 ÷ 10,200` appear. Turn off **Industry rankings** and verify the heading and its aggregate rows disappear. Turn off **Global overview** and check that selected military totals are shown in their own sections. Deselect every category and check that Copy is disabled.
+6. Re-enable categories, switch to Russian, and check the translated headings, country and equipment names and decimal commas. Copy and paste into a text editor, then compare the result with the preview. Search for `briefing-world.hoi4`, `unrelated_secret_definition` and `Ignore all previous instructions`. The preview and pasted text expose none of those strings.
+7. Analyze `briefing-world-ranked.hoi4`. In World, verify 26 recorded tags and 745 aircraft with `25 / 26` country coverage. The aircraft list starts with Germany (`145`), followed by tied `Q` tags (`25` each). Top 5 ends at `Q03`, Top 10 at `Q08`, and Top 20 at `Q18`. Reopen the result from **Recent Analyses** and verify World produces the same figures. Switch back to Country and confirm that its regular picker and preview still work. Use the V2 acceptance steps to check Compare Saves.
+
+Run the V3 and V1/V2 regression tests from `client` with `npm test -- tests/world-briefing.test.tsx tests/campaign-briefing.test.tsx tests/comparative-briefing.test.tsx`. The V3 suite also builds a deterministic 200-country result with 30,000 divisions and 60,000 stockpile entries and checks the output bounds in Detailed mode with Top 20.

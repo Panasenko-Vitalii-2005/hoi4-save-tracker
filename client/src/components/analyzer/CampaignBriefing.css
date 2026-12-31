@@ -5,6 +5,14 @@
   padding: 20px;
 }
 
+.campaign-briefing-scope {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
 .campaign-briefing-controls,
 .campaign-briefing-controls .compact-field,
 .campaign-briefing-sections {

@@ -79,3 +79,12 @@ export const CAMPAIGN_BRIEFING_TARGET_SAVE = CAMPAIGN_BRIEFING_SAVE
   .replace("amount=-12.5", "amount=5")
   .replace("count=145", "count=175")
   .replace("ship={ id={ id=72 type=42 } }", "ship={ id={ id=72 type=42 } } ship={ id={ id=73 type=42 } }");
+
+const tiedAirWings = Array.from({ length: 24 }, (_, index) =>
+  `air_wings={ tag="Q${String(index).padStart(2, "0")}" count=25 }`,
+).reverse().join("\n");
+
+export const CAMPAIGN_BRIEFING_WORLD_RANKED_SAVE = CAMPAIGN_BRIEFING_SAVE.replace(
+  'air_wing_pool={ air_wings={ tag="GER" count=145 } }',
+  `air_wing_pool={\nair_wings={ tag="GER" count=145 }\n${tiedAirWings}\n}`,
+);

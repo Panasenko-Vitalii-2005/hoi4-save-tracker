@@ -1,10 +1,6 @@
-import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { analyzeSave } from "../../server/src/hoi4/hoi4-parser";
 import { AnalyzerTab } from "../src/components/analyzer/AnalyzerTab";
 import { i18n } from "../src/i18n";
 import { briefingCountryTags, extractBriefingSnapshot } from "../src/lib/campaign-briefing/extract";
@@ -12,24 +8,13 @@ import { formatCampaignBriefing } from "../src/lib/campaign-briefing/markdown";
 import { BRIEFING_SECTIONS, type BriefingMode, type BriefingSectionId } from "../src/lib/campaign-briefing/model";
 import type { AnalyzeResult } from "../src/types";
 import { seedCsrfCookie } from "./auth-fixture";
+import { analyzeBriefingFixture as analyzeFixture } from "./fixtures/analyze-briefing-fixture";
 import { CAMPAIGN_BRIEFING_SAVE } from "./fixtures/campaign-briefing.fixture";
 import { installUploadXhr, UploadXhr } from "./xhr-fixture";
 
 vi.mock("react-plotly.js", () => ({
   default: ({ data }: { data: unknown }) => <div data-traces={JSON.stringify(data)} />,
 }));
-
-function analyzeFixture(content = CAMPAIGN_BRIEFING_SAVE): AnalyzeResult {
-  const directory = mkdtempSync(join(tmpdir(), "hoi4-briefing-"));
-  const file = join(directory, "private-fixture.hoi4");
-  writeFileSync(file, content);
-  try {
-    return analyzeSave(file, { validateInput: true });
-  } finally {
-    unlinkSync(file);
-    rmdirSync(directory);
-  }
-}
 
 const result = analyzeFixture();
 const renderBriefing = (
@@ -338,6 +323,54 @@ describe("Campaign Briefing tab", () => {
     expect(preview.value).toContain("Dockyards in owned states (building levels) — 3");
   });
 
+  test("switches scopes and copies the current World preview without further requests", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText } }));
+    await openTab(result);
+    const scope = container.querySelector<HTMLSelectElement>(".campaign-briefing-scope select")!;
+    const visiblePanel = () => container.querySelector<HTMLDivElement>("div:not([hidden]) > .campaign-briefing")!;
+    expect(scope.value).toBe("country");
+    await select(visiblePanel().querySelector("select")!, "ENG");
+    await select(scope, "world");
+
+    const panel = visiblePanel();
+    const [limit, mode] = panel.querySelectorAll("select");
+    const preview = panel.querySelector("textarea")!;
+    expect([...limit.options].map(({ text }) => text)).toEqual(["Top 5", "Top 10", "Top 20"]);
+    expect(limit.value).toBe("5");
+    expect(mode.value).toBe("compact");
+    expect(preview.value).toContain("# Global World Briefing");
+    expect(preview.value).toContain("Recorded countries — 2");
+    await select(limit, "20");
+    await select(mode, "detailed");
+    expect(preview.value).toContain("Countries by current division personnel");
+    const industry = [...panel.querySelectorAll("label")].find((label) => label.textContent === "Industry rankings")!;
+    await act(async () => industry.querySelector("input")!.click());
+    expect(preview.value).not.toContain("## Industry rankings");
+    expect(preview.value).not.toContain("Dockyards");
+
+    await act(async () => { await i18n.changeLanguage("ru"); });
+    expect(scope.selectedOptions[0].text).toBe("Мир");
+    expect(limit.selectedOptions[0].text).toBe("Первые 20");
+    expect(preview.value).toContain("# Мировая сводка кампании");
+    expect(preview.value).toContain("Германия (GER)");
+    expect(preview.value).toContain("Пехотное снаряжение I");
+    const copy = panel.querySelector("button")!;
+    await act(async () => copy.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(preview.value);
+    expect(fetch).not.toHaveBeenCalled();
+
+    await select(scope, "country");
+    expect(visiblePanel().querySelector("select")?.value).toBe("ENG");
+    await select(scope, "world");
+    expect(visiblePanel().querySelector("textarea")).toBe(preview);
+    expect(limit.value).toBe("20");
+    expect(industry.querySelector("input")?.checked).toBe(false);
+    await act(async () => panel.querySelectorAll<HTMLInputElement>('input:checked').forEach((box) => box.click()));
+    expect(copy.disabled).toBe(true);
+    expect(panel.querySelector("textarea")).toBeNull();
+  });
+
   test("selects the Markdown when clipboard access fails and disables copy for empty selections", async () => {
     const writeText = vi.fn().mockRejectedValue(new Error("Clipboard blocked"));
     vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText } }));
@@ -365,6 +398,8 @@ describe("Campaign Briefing tab", () => {
     });
     expect(container.querySelector(".campaign-briefing")?.textContent).toContain("No countries are available");
     expect(container.querySelector(".campaign-briefing button")).toBeNull();
+    await select(container.querySelector(".campaign-briefing-scope select")!, "world");
+    expect(container.querySelector("textarea")?.value).toContain("Recorded countries — 0");
   });
 
   test("opens the briefing after the regular upload flow returns an analysis", async () => {
