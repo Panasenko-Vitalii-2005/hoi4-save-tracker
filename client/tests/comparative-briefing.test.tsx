@@ -110,6 +110,8 @@ describe("Comparative Campaign Briefing", () => {
     expect(text).toContain("Страна — Германия (GER)");
     expect(text).toContain("| Сталь | -2,75 | 3,5 | +6,25 | Н/Д |");
     expect(text).toContain("| Вспомогательное снаряжение | -12,5 | 5 | +17,5 | Н/Д |");
+    expect(text).toContain("| Пехотное снаряжение I |");
+    expect(text).not.toMatch(/Germany|Infantry Equipment I|Support Equipment/);
     expect(text).toContain("≈+11,11 п. п.");
     const sections = renderBriefing(base, target, { sections: ["military"] }).markdown;
     expect(sections).toContain("## Campaign context");
@@ -216,6 +218,10 @@ describe("Comparative briefing in Compare Saves", () => {
     expect(preview.value).not.toContain("## Industry");
     await act(async () => i18n.changeLanguage("ru"));
     expect(preview.value).toContain("Великобритания (ENG)");
+    expect(country.selectedOptions[0].textContent).toBe("Великобритания (ENG)");
+    await select(country, "GER");
+    expect(preview.value).toContain("Германия (GER)");
+    expect(preview.value).toContain("Пехотное снаряжение I");
     const copy = details.querySelector("button")!;
     await act(async () => copy.click());
     expect(writeText).toHaveBeenCalledExactlyOnceWith(preview.value);

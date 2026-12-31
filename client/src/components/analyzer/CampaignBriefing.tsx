@@ -1,7 +1,8 @@
 import { useId, useMemo, useRef, useState } from "react";
 import { appLocale, useAppTranslation } from "@/i18n";
 import type { AnalyzeResult } from "@/types";
-import { formatCountryDisplayName, resolvePreferredCountryTag } from "@/lib/utils";
+import { resolvePreferredCountryTag } from "@/lib/utils";
+import { formatBriefingCountryLabel } from "@/lib/campaign-briefing/catalog-names";
 import { briefingCountryTags, extractBriefingSnapshot } from "@/lib/campaign-briefing/extract";
 import { formatCampaignBriefing } from "@/lib/campaign-briefing/markdown";
 import { BRIEFING_SECTIONS, type BriefingMode, type BriefingOptions, type BriefingTranslate } from "@/lib/campaign-briefing/model";
@@ -31,14 +32,12 @@ export function CampaignBriefing({
 
 export function BriefingEditor<Section extends string>({
   tags, preferredCountryTag, sectionIds, sectionLabel, build,
-  countryLabel = formatCountryDisplayName,
   noCountries = "briefing.noCountries",
 }: {
   tags: readonly string[];
   preferredCountryTag?: string | null;
   sectionIds: readonly Section[];
   sectionLabel: (id: Section) => string;
-  countryLabel?: (tag: string) => string;
   noCountries?: string;
   build: (tag: string, options: BriefingOptions<Section>, t: BriefingTranslate, locale: string) =>
     { markdown: string; unavailableSections: readonly Section[] } | null;
@@ -82,7 +81,7 @@ export function BriefingEditor<Section extends string>({
             setFeedback(null);
           }}>
             {tags.map((countryTag) => (
-              <option key={countryTag} value={countryTag}>{countryLabel(countryTag)}</option>
+              <option key={countryTag} value={countryTag}>{formatBriefingCountryLabel(countryTag, locale)}</option>
             ))}
           </select>
         </label>

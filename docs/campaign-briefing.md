@@ -38,7 +38,7 @@ The division summary groups by the enclosing country block and reads the first d
 
 ## Data requiring more coverage
 
-- The saved version number has no accompanying validated list of active mods in the analysis result. The bundled country and equipment definition catalogs are English. Russian UI and Markdown use those catalog names where a Russian name is unavailable.
+- The saved version number has no accompanying validated list of active mods in the analysis result. The country picker and Markdown use standard country and equipment names in the interface language. When a Russian translation is unavailable, the English catalog name is used.
 - Stability, war support, free manpower, national mobilization potential and national fuel require validated country-level save fields and unit semantics. The existing division fuel values describe individual divisions.
 - The result has no current-war roster, faction membership or authoritative list of allies and enemies. Bilateral casualties describe recorded war relations and do not establish current participation.
 - A negative resource or stockpile balance is reported as a signed saved value. Runtime industrial shortages, replenishment needs and equipment production or consumption require independently validated metrics.

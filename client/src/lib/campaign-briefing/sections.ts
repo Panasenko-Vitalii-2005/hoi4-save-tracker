@@ -1,6 +1,7 @@
 import type {
   BriefingMode, BriefingSectionId, BriefingSnapshot, BriefingTranslate,
 } from "./model";
+import { briefingCountryName, localizeBriefingName } from "./catalog-names";
 
 export type FactValue = string | number | { numerator: number; denominator: number };
 type FactValues = Array<{ label?: string; value: FactValue }>;
@@ -15,6 +16,7 @@ function stockpileGroup(
   { entries, otherDefinitions, unresolvedEntries }: BriefingSnapshot["stockpile"],
   mode: BriefingMode,
   t: BriefingTranslate,
+  locale: string,
 ): Group {
   const visible = mode === "compact" ? entries.slice(0, 5) : entries;
   const notes = [];
@@ -25,7 +27,7 @@ function stockpileGroup(
   if (unresolvedEntries) notes.push(t("briefing.unresolvedStockpile", { count: unresolvedEntries }));
   return {
     heading: t("briefing.stockpileHeading"),
-    facts: visible.flatMap(({ name, amount }) => fact(name, amount)),
+    facts: visible.flatMap(({ name, nameRu, amount }) => fact(localizeBriefingName(name, nameRu, locale), amount)),
     notes,
   };
 }
@@ -34,9 +36,10 @@ export function buildBriefingSections(
   snapshot: BriefingSnapshot,
   mode: BriefingMode,
   t: BriefingTranslate,
+  locale: string,
 ): Record<BriefingSectionId, Group[]> {
   const detailed = mode === "detailed";
-  const { country, industry, military, manpower } = snapshot;
+  const { countryTag, industry, military, manpower } = snapshot;
   const { current, required, missing } = manpower.divisions;
   const { civilian, military: militaryFactories, dockyards } = industry;
   const ownedTotal = civilian !== null && militaryFactories !== null && dockyards !== null
@@ -68,8 +71,8 @@ export function buildBriefingSections(
 
   return {
     context: [{ facts: [
-      ...fact(t("briefing.country"), country.name),
-      ...fact(t("briefing.tag"), country.tag),
+      ...fact(t("briefing.country"), briefingCountryName(countryTag, locale)),
+      ...fact(t("briefing.tag"), countryTag),
       ...fact(t("briefing.date"), snapshot.date),
       ...fact(t("briefing.version"), snapshot.gameVersion),
     ] }],
@@ -104,7 +107,7 @@ export function buildBriefingSections(
       : null) }],
     resources: [
       { heading: t("briefing.ledgerHeading"), facts: resourceFacts },
-      stockpileGroup(snapshot.stockpile, mode, t),
+      stockpileGroup(snapshot.stockpile, mode, t, locale),
     ],
     international: [],
   };

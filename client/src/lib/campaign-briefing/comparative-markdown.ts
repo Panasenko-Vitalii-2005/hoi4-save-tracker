@@ -1,4 +1,4 @@
-import { formatCountryDisplayName } from "@/lib/utils";
+import { formatBriefingCountryLabel, localizeBriefingName } from "./catalog-names";
 import {
   buildComparativeBriefing,
   COMPARATIVE_SECTIONS,
@@ -9,12 +9,6 @@ import {
 } from "./comparative";
 import { briefingValueFormatter } from "./markdown";
 import type { BriefingOptions, BriefingTranslate } from "./model";
-import { BRIEFING_COUNTRY_NAMES_RU } from "./country-names-ru";
-
-export function comparativeCountryLabel(tag: string, locale: string) {
-  const localized = locale.startsWith("ru") && BRIEFING_COUNTRY_NAMES_RU[tag];
-  return localized ? `${localized} (${tag})` : formatCountryDisplayName(tag);
-}
 
 export function comparativeSectionLabel(section: ComparativeSection) {
   return section === "stockpile" || section === "resources"
@@ -46,7 +40,7 @@ export function formatComparativeBriefing(
     .formatToParts(0).map(({ type, value }) => type === "integer" ? "" : value).join("");
   const context = [
     `## ${t("briefing.sections.context")}`,
-    `- ${t("briefing.country")} — ${comparativeCountryLabel(tag, locale)}`,
+    `- ${t("briefing.country")} — ${formatBriefingCountryLabel(tag, locale)}`,
     `- ${t("comparativeBriefing.baseDate")} — ${briefing.dates.before ?? unavailable}`,
     `- ${t("comparativeBriefing.targetDate")} — ${briefing.dates.after ?? unavailable}`,
     `- ${t("comparativeBriefing.duration")} — ${number(briefing.dates.days)}`,
@@ -111,7 +105,7 @@ export function formatComparativeBriefing(
     const tables = groups.flatMap(({ heading, rows }) => [
       ...(heading ? [`### ${t(heading)}`] : []),
       table(rows, (row) => section === "stockpile"
-        ? (locale.startsWith("ru") ? row.labelRu ?? row.label : row.label)
+        ? localizeBriefingName(row.label, row.labelRu, locale)
         : t(row.label)),
     ]);
     if (tables.length || notes.length) {

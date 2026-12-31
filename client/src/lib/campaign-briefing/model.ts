@@ -1,5 +1,6 @@
 import type { RulingIdeology } from "@/types";
 import type { EconomyResource } from "@/types/economy";
+import type { BriefingCatalogNames } from "./catalog-names";
 
 export const BRIEFING_SECTIONS = [
   "context", "industry", "military", "manpower", "political", "resources", "international",
@@ -14,7 +15,7 @@ export interface BriefingOptions<Section extends string = BriefingSectionId> {
 }
 
 export interface BriefingSnapshot {
-  country: { tag: string; name: string | null };
+  countryTag: string;
   date: string | null;
   gameVersion: string | null;
   industry: {
@@ -46,7 +47,7 @@ export interface BriefingSnapshot {
     production: number | null;
   }>;
   stockpile: {
-    entries: Array<{ name: string; amount: number }>;
+    entries: Array<BriefingCatalogNames & { amount: number }>;
     otherDefinitions: number;
     unresolvedEntries: number;
   };

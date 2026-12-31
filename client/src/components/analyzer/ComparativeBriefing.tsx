@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { appLocale, useAppTranslation } from "@/i18n";
+import { useAppTranslation } from "@/i18n";
 import { isAnalyzeResult } from "@/lib/analyze-result";
 import { apiFetch } from "@/lib/api-client";
 import {
@@ -8,7 +8,6 @@ import {
   type BriefingAnalysis,
 } from "@/lib/campaign-briefing/comparative";
 import {
-  comparativeCountryLabel,
   comparativeSectionLabel,
   formatComparativeBriefing,
 } from "@/lib/campaign-briefing/comparative-markdown";
@@ -43,8 +42,7 @@ function ComparativeBriefingContent({ data, preferredCountryTag }: {
   data: AnalysisComparisonDto;
   preferredCountryTag: string | null;
 }) {
-  const { t, i18n } = useAppTranslation();
-  const locale = appLocale(i18n.language);
+  const { t } = useAppTranslation();
   const { baseHash, targetHash } = data;
   const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState<{
@@ -89,7 +87,6 @@ function ComparativeBriefingContent({ data, preferredCountryTag }: {
     <BriefingEditor
       tags={tags}
       preferredCountryTag={preferredCountryTag}
-      countryLabel={(tag) => comparativeCountryLabel(tag, locale)}
       noCountries="comparativeBriefing.noCountries"
       sectionIds={COMPARATIVE_SECTIONS}
       sectionLabel={comparativeSectionLabel}

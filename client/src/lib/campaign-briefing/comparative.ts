@@ -1,12 +1,11 @@
 import type { AnalyzeResult } from "@/types";
 import type { AnalysisComparisonDto } from "@/types/analysis-comparison";
 import { ECONOMY_RESOURCES } from "@/types/economy";
-import { getKnownEquipmentDefinitionName } from "@/lib/equipmentNames";
 import { relativeChangePercent } from "@/lib/snapshot-change";
 import { parseHoi4Date } from "@/lib/utils";
 import { briefingCountryTags, extractBriefingSnapshot } from "./extract";
 import type { BriefingMode, BriefingSnapshot } from "./model";
-import { BRIEFING_EQUIPMENT_NAMES_RU } from "./equipment-names-ru";
+import { briefingEquipmentNames } from "./catalog-names";
 
 export const COMPARATIVE_SECTIONS = ["industry", "military", "manpower", "resources", "stockpile"] as const;
 export type ComparativeSection = (typeof COMPARATIVE_SECTIONS)[number];
@@ -156,19 +155,19 @@ export function buildComparativeBriefing(
   let unnamed = 0;
   const stockpile = definitions.flatMap(({ equipmentDefinition, stockpile }) => {
     if (!stockpile) return [];
-    const name = getKnownEquipmentDefinitionName(equipmentDefinition);
+    const names = briefingEquipmentNames(equipmentDefinition);
     const { balance, presence } = stockpile;
-    const row = metric(name ?? "",
+    const row = metric(names?.name ?? "",
       before && presence !== "target_only" ? balance.before : null,
       after && presence !== "base_only" ? balance.after : null,
       "balance",
     );
     if (!available(row)) return [];
-    if (!name) {
+    if (!names) {
       unnamed++;
       return [];
     }
-    return [{ ...row, labelRu: BRIEFING_EQUIPMENT_NAMES_RU[equipmentDefinition.trim().toLowerCase()] }];
+    return [{ ...row, labelRu: names.nameRu }];
   }).sort((a, b) => stockpileMagnitude(b) - stockpileMagnitude(a) || a.label.localeCompare(b.label, "en"));
   const visibleStockpile = detailed ? stockpile : stockpile.slice(0, 5);
 

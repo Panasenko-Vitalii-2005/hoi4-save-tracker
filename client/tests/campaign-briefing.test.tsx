@@ -167,6 +167,34 @@ describe("Campaign Briefing from an analyzed save", () => {
     }
   });
 
+  test("localizes the Soviet country and stockpile catalog labels in Russian Markdown", () => {
+    const soviet = analyzeFixture(CAMPAIGN_BRIEFING_SAVE
+      .replaceAll("GER", "SOV")
+      .replace("support_equipment_1", "infantry_equipment_0")
+      .replace("train_equipment_1", "anti_air_equipment_1")
+      .replace("light_tank_chassis_1", "light_tank_chassis_2")
+      .replace("motorized_equipment_0", "motorized_equipment_1"));
+    const snapshot = extractBriefingSnapshot(soviet, "SOV")!;
+    const options = { mode: "detailed", sections: ["context", "resources"] } as const;
+    const english = formatCampaignBriefing(snapshot, options, i18n.getFixedT("en"), "en-US").markdown;
+    const russian = formatCampaignBriefing(snapshot, options, i18n.getFixedT("ru"), "ru-RU").markdown;
+    for (const [en, ru] of [
+      ["Soviet Union", "Советский Союз"],
+      ["Infantry Equipment I", "Пехотное снаряжение I"],
+      ["Basic Infantry Equipment", "Базовое пехотное снаряжение"],
+      ["Towed Anti-Aircraft", "Буксируемое зенитное орудие"],
+      ["Improved Light Tank", "Улучшенный лёгкий танк"],
+      ["Towed Artillery", "Буксируемая артиллерия"],
+      ["Truck", "Грузовик"],
+    ]) {
+      expect(english).toContain(en);
+      expect(russian).toContain(ru);
+      expect(russian).not.toContain(en);
+    }
+    expect(russian).toContain("Тег страны — SOV");
+    expect(russian).not.toContain("unrelated_secret_definition");
+  });
+
   test.each(["compact", "detailed"] as const)("formats decimals and stockpile notes in EN and RU in %s", (mode) => {
     const snapshot = extractBriefingSnapshot(result, "GER")!;
     snapshot.stockpile.entries = [
@@ -174,7 +202,7 @@ describe("Campaign Briefing from an analyzed save", () => {
       { name: "Support Equipment", amount: -894.9369200000001 },
       { name: "Early Truck", amount: 107.89184 },
       { name: "Civilian Train", amount: -0.00073 },
-      { name: "Towed Artillery", amount: 0 },
+      { name: "English-only catalog label", amount: 0 },
       { name: "Truck", amount: 1 },
       { name: "Basic Light Tank", amount: 2 },
     ];
@@ -186,7 +214,7 @@ describe("Campaign Briefing from an analyzed save", () => {
     const russian = formatCampaignBriefing(snapshot, options, i18n.getFixedT("ru"), "ru-RU").markdown.replace(/[\u00a0\u202f]/g, " ");
     for (const value of ["≈52,735", "≈-894.94", "≈107.89", "-0.00073", "≈1.2E-8"]) expect(english).toContain(value);
     for (const value of ["≈52 735", "≈-894,94", "≈107,89", "-0,00073", "≈1,2E-8"]) expect(russian).toContain(value);
-    expect(russian).toContain("Towed Artillery — 0");
+    expect(russian).toContain("English-only catalog label — 0");
     expect(russian).toContain("Для 2 типов оснащения нет названия в каталоге.");
     expect(russian).toContain("Не удалось сопоставить 5 складских записей с оснащением.");
     expect(russian).not.toContain("no catalog display name");
@@ -281,6 +309,10 @@ describe("Campaign Briefing tab", () => {
 
     await act(async () => { await i18n.changeLanguage("ru"); });
     expect(preview.value).toContain("# Сводка кампании");
+    expect(country.selectedOptions[0].textContent).toBe("Великобритания (ENG)");
+    expect(preview.value).toContain("Страна — Великобритания");
+    await select(country, "GER");
+    expect(preview.value).toContain("Пехотное снаряжение I");
     expect(copy.textContent).toBe("Скопировать сводку");
   });
 

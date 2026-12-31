@@ -40,7 +40,7 @@ export function formatCampaignBriefing(
   t: BriefingTranslate,
   locale: string,
 ) {
-  const sections = buildBriefingSections(snapshot, mode, t);
+  const sections = buildBriefingSections(snapshot, mode, t, locale);
   const unavailableSections: BriefingSectionId[] = [];
   const blocks = [];
   const formatValue = briefingValueFormatter(locale);

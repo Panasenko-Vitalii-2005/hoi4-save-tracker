@@ -1,8 +1,7 @@
 import type { AnalyzeResult, CountryDivisionSummary } from "@/types";
 import { ECONOMY_RESOURCES } from "@/types/economy";
-import { countryFullName } from "@/lib/utils";
-import { getKnownEquipmentDefinitionName } from "@/lib/equipmentNames";
 import { industryMetricValue } from "@/lib/industry-metrics";
+import { briefingEquipmentNames } from "./catalog-names";
 import type { BriefingSnapshot } from "./model";
 
 const COUNTRY_TAG = /^[A-Z][A-Z0-9]{2}$/;
@@ -78,8 +77,8 @@ export function extractBriefingSnapshot(
   let otherDefinitions = 0;
   for (const { definition, amount } of stockpile?.definitions ?? []) {
     if (finite(amount) === null) continue;
-    const name = typeof definition === "string" && getKnownEquipmentDefinitionName(definition);
-    if (name) entries.push({ name, amount });
+    const names = typeof definition === "string" && briefingEquipmentNames(definition);
+    if (names) entries.push({ ...names, amount });
     else otherDefinitions++;
   }
   entries.sort((left, right) =>
@@ -87,9 +86,8 @@ export function extractBriefingSnapshot(
     compareText(left.name, right.name) || right.amount - left.amount,
   );
 
-  const name = countryFullName(tag);
   return {
-    country: { tag, name: name === tag ? null : name },
+    countryTag: tag,
     date: safeMatch(result.game_date, GAME_DATE) ? result.game_date : null,
     gameVersion: safeMatch(result.gameVersion, VERSION) ? result.gameVersion : null,
     industry: {
